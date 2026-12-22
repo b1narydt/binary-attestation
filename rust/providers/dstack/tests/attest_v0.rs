@@ -710,6 +710,57 @@ fn verifier_construction_refuses_incomplete_trust() {
         Err(Denial::VerifierUnavailable)
     ));
     assert_eq!(DstackTrust::new(kms_pins()).min_collateral_issued_ms, 0);
+    assert_eq!(DstackTrust::new(kms_pins()).min_root_crl_issued_ms, None);
+}
+
+#[test]
+fn root_crl_emergency_floor_is_optional_and_enforced_when_set() {
+    let probe = probe_did();
+    assert_eq!(collateral().root_crl_issued_at_ms(), ROOT_CRL_ISSUED_MS);
+
+    let mut trust = common::trust();
+    trust.min_root_crl_issued_ms = None;
+    let verifier = DstackAttestV0Verifier::new(trust).expect("verifier");
+    verify(&verifier, &probe).expect("None root CRL floor allows captured collateral");
+
+    let mut trust = common::trust();
+    trust.min_root_crl_issued_ms = Some(ROOT_CRL_ISSUED_MS);
+    let verifier = DstackAttestV0Verifier::new(trust).expect("verifier");
+    verify(&verifier, &probe).expect("exact root CRL floor passes");
+
+    let mut trust = common::trust();
+    trust.min_root_crl_issued_ms = Some(ROOT_CRL_ISSUED_MS + 1);
+    let verifier = DstackAttestV0Verifier::new(trust).expect("verifier");
+    assert_eq!(
+        verify(&verifier, &probe).err(),
+        Some(Denial::EndorsementsStale)
+    );
+}
+
+#[test]
+fn kms_ca_spki_pin_must_be_p256() {
+    // secp256k1 (1.3.132.0.10) SPKI has valid DER structure and id-ecPublicKey
+    // OID, but must be rejected because the KMS CA pin is P-256 only.
+    let secp256k1_spki_der = hex_decode(
+        "3056301006072a8648ce3d020106052b8104000a0342000479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8",
+    );
+    let mut trust = common::trust();
+    trust.kms.ca_spki_der = secp256k1_spki_der;
+    assert!(matches!(
+        DstackAttestV0Verifier::new(trust),
+        Err(Denial::VerifierUnavailable)
+    ));
+
+    // Ed25519 (1.3.101.112) SPKI is not id-ecPublicKey.
+    let ed25519_spki_der = hex_decode(
+        "302a300506032b6570032100d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    );
+    let mut trust = common::trust();
+    trust.kms.ca_spki_der = ed25519_spki_der;
+    assert!(matches!(
+        DstackAttestV0Verifier::new(trust),
+        Err(Denial::VerifierUnavailable)
+    ));
 }
 
 #[test]

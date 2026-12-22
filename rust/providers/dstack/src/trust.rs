@@ -3,9 +3,12 @@
 use std::collections::BTreeSet;
 
 use binary_attestation_core::Denial;
-use der::Decode;
+use der::{Decode, asn1::ObjectIdentifier};
 use k256::PublicKey;
 use x509_cert::spki::SubjectPublicKeyInfoOwned;
+
+const ID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+const SECP256R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
 
 /// Spec §11 "KMS anchor": the pair `(kms_ca_spki, kms_k256_root)` plus an
 /// optional `mr-kms` pin. Neither root is ever taken from evidence.
@@ -25,8 +28,16 @@ impl KmsPins {
         if self.ca_spki_der.is_empty() || self.ca_spki_der.len() > 4096 {
             return Err(Denial::VerifierUnavailable);
         }
-        SubjectPublicKeyInfoOwned::from_der(&self.ca_spki_der)
+        let spki = SubjectPublicKeyInfoOwned::from_der(&self.ca_spki_der)
             .map_err(|_| Denial::VerifierUnavailable)?;
+        let curve = spki
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|params| params.decode_as::<ObjectIdentifier>().ok());
+        if spki.algorithm.oid != ID_EC_PUBLIC_KEY || curve != Some(SECP256R1) {
+            return Err(Denial::VerifierUnavailable);
+        }
         if !matches!(self.k256_root[0], 2 | 3) {
             return Err(Denial::VerifierUnavailable);
         }
@@ -44,6 +55,9 @@ pub struct DstackTrust {
     /// TCB info, QE identity and PCK CRL. The root CRL is excluded because
     /// Intel issues it on a much longer cadence.
     pub min_collateral_issued_ms: u64,
+    /// Optional emergency floor on the Intel Root CA CRL `thisUpdate` time.
+    /// When `None`, the long-lived root CRL is excluded from the freshness floor.
+    pub min_root_crl_issued_ms: Option<u64>,
     /// Accepted DCAP TCB statuses (default `UpToDate`).
     pub allowed_tcb_statuses: BTreeSet<String>,
     /// Accepted Intel advisory identifiers. An empty set accepts only reports
@@ -63,6 +77,7 @@ impl DstackTrust {
         Self {
             root_ca_der: None,
             min_collateral_issued_ms: 0,
+            min_root_crl_issued_ms: None,
             allowed_tcb_statuses: BTreeSet::from(["UpToDate".into()]),
             allowed_advisory_ids: BTreeSet::new(),
             allowed_os_image_hashes: BTreeSet::new(),

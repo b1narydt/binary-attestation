@@ -50,6 +50,8 @@ pub const COLLATERAL_EARLIEST_EXPIRY_MS: u64 = 1_793_838_371_000;
 /// Oldest freshness-floor time: TCB info's 2026-10-06T00:26:11Z issue date.
 /// The QE identity and PCK CRL are newer; the annual root CRL is excluded.
 pub const COLLATERAL_ISSUED_MS: u64 = 1_791_246_371_000;
+/// Captured Intel Root CA CRL `thisUpdate`: 2026-02-26T13:04:00Z.
+pub const ROOT_CRL_ISSUED_MS: u64 = 1_772_111_040_000;
 
 pub fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dstack-0.5.9-prod")
@@ -254,6 +256,7 @@ pub fn policy_artifact() -> DstackPolicyArtifactV1 {
         dcap_root: DcapRootV1::IntelSgxRootCaProd,
         min_collateral_issued_ms: U64Decimal::new(&COLLATERAL_ISSUED_MS.to_string())
             .expect("collateral floor"),
+        min_root_crl_issued_ms: None,
         allowed_tcb_statuses: vec!["UpToDate".into()],
         allowed_advisory_ids: vec![],
         allowed_os_image_hashes: vec![PROD_OS_IMAGE_HASH.into()],

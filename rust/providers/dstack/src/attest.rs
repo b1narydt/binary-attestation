@@ -105,6 +105,11 @@ impl DstackAttestV0Verifier {
         if collateral.issued_at_ms() < self.trust.min_collateral_issued_ms {
             return Err(Denial::EndorsementsStale);
         }
+        if let Some(floor) = self.trust.min_root_crl_issued_ms
+            && collateral.root_crl_issued_at_ms() < floor
+        {
+            return Err(Denial::EndorsementsStale);
+        }
         // DCAP verifies the quote chain to the policy-selected root. Require
         // the quote to carry the collateral's leaf so evidence cannot name a
         // different platform certificate.
@@ -307,7 +312,18 @@ fn classify_dcap_error(error: &anyhow::Error) -> Denial {
     let has = |needle: &str| text.contains(needle);
     if has("Revoked") || has("revoked") {
         Denial::Revoked
-    } else if has("expired") || has("Expired") || has("in the future") || has("date") {
+    } else if has("expired")
+        || has("Expired")
+        || has("in the future")
+        || has("NotValidYet")
+        || has("not yet valid")
+        || has("certificate date")
+        || has("invalid date")
+        || has("InvalidCertValidity")
+        || has("not_before")
+        || has("not_after")
+        || has("stale")
+    {
         Denial::EndorsementsStale
     } else if has("TCB status is invalid") || has("No matching TCB level") || has("below minimum") {
         Denial::TcbDisallowed
@@ -360,6 +376,34 @@ mod tests {
             Denial::RootUntrusted
         );
         assert_eq!(classify("Debug mode is enabled"), Denial::DebugMode);
+        assert_eq!(
+            classify("failed to validate signature"),
+            Denial::SignatureInvalid
+        );
+        assert_eq!(
+            classify("Signature is invalid for tcb_info in quote_collateral"),
+            Denial::SignatureInvalid
+        );
+        assert_eq!(
+            classify("InvalidCrlSignatureForPublicKey"),
+            Denial::SignatureInvalid
+        );
+        assert_eq!(
+            classify("CertNotValidYet { time: 0, not_before: 1 }"),
+            Denial::EndorsementsStale
+        );
+        assert_eq!(
+            classify("CrlExpired { time: 2, next_update: 1 }"),
+            Denial::EndorsementsStale
+        );
+        assert_eq!(
+            classify("TCBInfo issue date is in the future"),
+            Denial::EndorsementsStale
+        );
+        assert_eq!(
+            classify("Failed to parse TCB Info issue date"),
+            Denial::Malformed
+        );
         assert_eq!(classify("something else"), Denial::SignatureInvalid);
     }
 

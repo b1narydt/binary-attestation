@@ -360,3 +360,101 @@ fn policy_refuses_a_different_valid_snapshot_than_the_one_that_built_it() {
         Err(Denial::SecurityEpochChanged)
     );
 }
+
+#[test]
+fn min_root_crl_issued_ms_is_optional_and_wired_from_snapshot() {
+    let probe = probe_brc100();
+    let artifact = policy_artifact();
+    assert_eq!(artifact.min_root_crl_issued_ms, None);
+    let mut value = serde_json::to_value(&artifact).expect("serialize");
+    assert!(
+        value.get("minRootCrlIssuedMs").is_none(),
+        "None must be omitted to keep existing snapshot digests stable"
+    );
+    // Older JSON without minRootCrlIssuedMs still deserializes cleanly.
+    let parsed: DstackPolicyArtifactV1 = serde_json::from_value(value.clone()).expect("parse");
+    assert_eq!(parsed.min_root_crl_issued_ms, None);
+
+    // Unknown fields remain rejected.
+    value["unexpectedField"] = json!(true);
+    assert!(serde_json::from_value::<DstackPolicyArtifactV1>(value).is_err());
+
+    let mut artifact = policy_artifact();
+    artifact.min_root_crl_issued_ms = Some(
+        binary_attestation_core::U64Decimal::new(&(ROOT_CRL_ISSUED_MS + 1).to_string())
+            .expect("decimal"),
+    );
+    let json_val = serde_json::to_value(&artifact).expect("serialize");
+    assert_eq!(
+        json_val["minRootCrlIssuedMs"],
+        json!((ROOT_CRL_ISSUED_MS + 1).to_string())
+    );
+    let snapshot = snapshot_with_artifact(&probe.challenge, artifact);
+    let plugins = DstackSnapshotPlugins::from_snapshot(&snapshot).expect("plugins");
+    assert_eq!(
+        plugins.parent.trust().min_root_crl_issued_ms,
+        Some(ROOT_CRL_ISSUED_MS + 1)
+    );
+}
+
+#[test]
+fn production_pin_validation_requires_app_ids_and_td_fields() {
+    let probe = probe_brc100();
+    let claims = verified_claims(&probe);
+    let live = live_boot_measurements(&claims);
+
+    let mut artifact = policy_artifact();
+    artifact.allowed_boot_measurements = vec![live.clone()];
+    artifact
+        .validate_production_pins()
+        .expect("strict pins pass");
+    let snapshot = snapshot_with_artifact(&probe.challenge, artifact.clone());
+    DstackSnapshotPlugins::from_production_snapshot(&snapshot).expect("prod snapshot passes");
+
+    // Empty allowed_app_ids is refused.
+    let mut no_apps = artifact.clone();
+    no_apps.allowed_app_ids.clear();
+    assert_eq!(
+        no_apps.validate_production_pins(),
+        Err(Denial::VerifierUnavailable)
+    );
+    let snapshot = snapshot_with_artifact(&probe.challenge, no_apps);
+    assert!(matches!(
+        DstackSnapshotPlugins::from_production_snapshot(&snapshot),
+        Err(Denial::VerifierUnavailable)
+    ));
+
+    // Missing xfam is refused.
+    let mut no_xfam = artifact.clone();
+    no_xfam.allowed_boot_measurements[0].xfam = None;
+    assert_eq!(
+        no_xfam.validate_production_pins(),
+        Err(Denial::VerifierUnavailable)
+    );
+    let snapshot = snapshot_with_artifact(&probe.challenge, no_xfam);
+    assert!(matches!(
+        DstackSnapshotPlugins::from_production_snapshot(&snapshot),
+        Err(Denial::VerifierUnavailable)
+    ));
+
+    // Missing td_attributes is refused.
+    let mut no_attrs = artifact.clone();
+    no_attrs.allowed_boot_measurements[0].td_attributes = None;
+    assert_eq!(
+        no_attrs.validate_production_pins(),
+        Err(Denial::VerifierUnavailable)
+    );
+    let snapshot = snapshot_with_artifact(&probe.challenge, no_attrs);
+    assert!(matches!(
+        DstackSnapshotPlugins::from_production_snapshot(&snapshot),
+        Err(Denial::VerifierUnavailable)
+    ));
+
+    // Empty allowed_boot_measurements is refused.
+    let mut no_boot = artifact;
+    no_boot.allowed_boot_measurements.clear();
+    assert_eq!(
+        no_boot.validate_production_pins(),
+        Err(Denial::VerifierUnavailable)
+    );
+}

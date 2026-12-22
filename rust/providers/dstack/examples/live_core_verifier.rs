@@ -124,6 +124,7 @@ fn build_policy(
         profile: "dstack-attest-v0".into(),
         dcap_root: DcapRootV1::IntelSgxRootCaProd,
         min_collateral_issued_ms: U64Decimal::new(&collateral.issued_at_ms().to_string())?,
+        min_root_crl_issued_ms: None,
         allowed_tcb_statuses: pins.allowed_tcb_statuses,
         allowed_advisory_ids: pins.allowed_advisory_ids,
         allowed_os_image_hashes: pins.allowed_os_image_hashes,

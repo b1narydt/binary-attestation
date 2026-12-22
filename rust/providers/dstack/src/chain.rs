@@ -17,10 +17,10 @@ fn low_s_signature(raw: &[u8]) -> Result<Signature, Denial> {
     Ok(signature)
 }
 
-/// Recovers the compressed public key from a dstack 65-byte `r || s || v`
-/// link over `digest`. Only `v ∈ {0, 1}` (what dstack emits) and low-S
-/// signatures are accepted.
-pub(crate) fn recover_link(link: &[u8], digest: &[u8; 32]) -> Result<[u8; 33], Denial> {
+/// Validates the syntax of a dstack 65-byte `r || s || v` link: exact length,
+/// `v ∈ {0, 1}`, and canonical low-S signature bytes (without performing EC
+/// recovery over a synthetic digest).
+pub(crate) fn validate_link(link: &[u8]) -> Result<(Signature, RecoveryId), Denial> {
     if link.len() != 65 {
         return Err(Denial::Malformed);
     }
@@ -30,6 +30,14 @@ pub(crate) fn recover_link(link: &[u8], digest: &[u8; 32]) -> Result<[u8; 33], D
         _ => return Err(Denial::SignatureInvalid),
     };
     let signature = low_s_signature(&link[..64])?;
+    Ok((signature, recovery))
+}
+
+/// Recovers the compressed public key from a dstack 65-byte `r || s || v`
+/// link over `digest`. Only `v ∈ {0, 1}` (what dstack emits) and low-S
+/// signatures are accepted.
+pub(crate) fn recover_link(link: &[u8], digest: &[u8; 32]) -> Result<[u8; 33], Denial> {
+    let (signature, recovery) = validate_link(link)?;
     let key = VerifyingKey::recover_from_prehash(digest, &signature, recovery)
         .map_err(|_| Denial::SignatureInvalid)?;
     key.to_encoded_point(true)
@@ -76,10 +84,17 @@ mod tests {
             .as_bytes()
             .try_into()
             .unwrap();
+        assert!(validate_link(&link).is_ok());
         assert_eq!(recover_link(&link, &digest), Ok(expected));
         link[64] = 27;
+        assert_eq!(validate_link(&link).err(), Some(Denial::SignatureInvalid));
         assert_eq!(recover_link(&link, &digest), Err(Denial::SignatureInvalid));
+        assert_eq!(validate_link(&link[..64]).err(), Some(Denial::Malformed));
         assert_eq!(recover_link(&link[..64], &digest), Err(Denial::Malformed));
+        assert_eq!(
+            validate_link(&[0u8; 65]).err(),
+            Some(Denial::SignatureInvalid)
+        );
 
         let proof = key.sign_prehash_recoverable(&digest).unwrap().0;
         let der = proof.to_der();

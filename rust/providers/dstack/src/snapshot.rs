@@ -38,6 +38,11 @@ pub struct DstackPolicyArtifactV1 {
     pub profile: String,
     pub dcap_root: DcapRootV1,
     pub min_collateral_issued_ms: U64Decimal,
+    /// Optional emergency floor on the Intel Root CA CRL `thisUpdate` time.
+    /// Absent in older snapshots and omitted when `None` so existing digests
+    /// stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_root_crl_issued_ms: Option<U64Decimal>,
     pub allowed_tcb_statuses: Vec<String>,
     /// Empty means that the verified report must carry no advisory IDs.
     pub allowed_advisory_ids: Vec<String>,
@@ -71,6 +76,22 @@ impl DstackPolicyArtifactV1 {
             content: B64Url::from_bytes(&content),
         })
     }
+
+    /// Strict production floor check shared by consumers: requires non-empty
+    /// `allowed_app_ids` and non-empty `allowed_boot_measurements` with both
+    /// `xfam` and `td_attributes` pinned on every entry.
+    pub fn validate_production_pins(&self) -> Result<(), Denial> {
+        if self.allowed_app_ids.is_empty()
+            || self.allowed_boot_measurements.is_empty()
+            || self
+                .allowed_boot_measurements
+                .iter()
+                .any(|boot| boot.xfam.is_none() || boot.td_attributes.is_none())
+        {
+            return Err(Denial::VerifierUnavailable);
+        }
+        Ok(())
+    }
 }
 
 /// Snapshot-bound plugins registered together in one [`binary_attestation_core::CoreVerifier`].
@@ -86,24 +107,22 @@ impl DstackSnapshotPlugins {
     /// `snapshot`. A caller cannot combine a new `trustDigest` with old local
     /// verifier pins through this API.
     pub fn from_snapshot(snapshot: &SignedSecuritySnapshot) -> Result<Self, Denial> {
-        snapshot.validate()?;
-        let mut matching = snapshot.body.provider_artifacts.iter().filter(|artifact| {
-            artifact.provider == DSTACK_ATTEST_V0_PROVIDER
-                && artifact.media_type == DSTACK_POLICY_ARTIFACT_MEDIA_TYPE
-        });
-        let wrapped = matching.next().ok_or(Denial::PolicyUnknown)?;
-        if matching.next().is_some()
-            || wrapped.canonicalization != DSTACK_POLICY_ARTIFACT_CANONICALIZATION
-        {
-            return Err(Denial::Malformed);
-        }
-        let content = wrapped.content.decode_with_limit(MAX_BUNDLE_BYTES)?;
-        let artifact: DstackPolicyArtifactV1 =
-            serde_json::from_slice(&content).map_err(|_| Denial::Malformed)?;
-        if jcs_bytes(&artifact)? != content || artifact.profile != DSTACK_ATTEST_V0_PROVIDER {
-            return Err(Denial::Malformed);
-        }
+        let artifact = parse_policy_artifact(snapshot)?;
+        Self::from_artifact_and_snapshot(artifact, snapshot)
+    }
 
+    /// Builds snapshot-bound plugins after enforcing
+    /// [`DstackPolicyArtifactV1::validate_production_pins`].
+    pub fn from_production_snapshot(snapshot: &SignedSecuritySnapshot) -> Result<Self, Denial> {
+        let artifact = parse_policy_artifact(snapshot)?;
+        artifact.validate_production_pins()?;
+        Self::from_artifact_and_snapshot(artifact, snapshot)
+    }
+
+    fn from_artifact_and_snapshot(
+        artifact: DstackPolicyArtifactV1,
+        snapshot: &SignedSecuritySnapshot,
+    ) -> Result<Self, Denial> {
         let kms = KmsPins {
             ca_spki_der: artifact.kms_ca_spki_der.decode_with_limit(4096)?,
             k256_root: lower_hex_array::<33>(&artifact.kms_k256_root)?,
@@ -119,6 +138,7 @@ impl DstackSnapshotPlugins {
             DcapRootV1::CustomDer { der } => Some(der.decode_with_limit(4096)?),
         };
         trust.min_collateral_issued_ms = artifact.min_collateral_issued_ms.get();
+        trust.min_root_crl_issued_ms = artifact.min_root_crl_issued_ms.map(U64Decimal::get);
         trust.allowed_tcb_statuses = unique_text(&artifact.allowed_tcb_statuses, false)?;
         trust.allowed_advisory_ids = unique_text(&artifact.allowed_advisory_ids, true)?;
         trust.allowed_os_image_hashes = unique_hex::<32>(&artifact.allowed_os_image_hashes, false)?;
@@ -144,6 +164,29 @@ impl DstackSnapshotPlugins {
             policy,
         })
     }
+}
+
+fn parse_policy_artifact(
+    snapshot: &SignedSecuritySnapshot,
+) -> Result<DstackPolicyArtifactV1, Denial> {
+    snapshot.validate()?;
+    let mut matching = snapshot.body.provider_artifacts.iter().filter(|artifact| {
+        artifact.provider == DSTACK_ATTEST_V0_PROVIDER
+            && artifact.media_type == DSTACK_POLICY_ARTIFACT_MEDIA_TYPE
+    });
+    let wrapped = matching.next().ok_or(Denial::PolicyUnknown)?;
+    if matching.next().is_some()
+        || wrapped.canonicalization != DSTACK_POLICY_ARTIFACT_CANONICALIZATION
+    {
+        return Err(Denial::Malformed);
+    }
+    let content = wrapped.content.decode_with_limit(MAX_BUNDLE_BYTES)?;
+    let artifact: DstackPolicyArtifactV1 =
+        serde_json::from_slice(&content).map_err(|_| Denial::Malformed)?;
+    if jcs_bytes(&artifact)? != content || artifact.profile != DSTACK_ATTEST_V0_PROVIDER {
+        return Err(Denial::Malformed);
+    }
+    Ok(artifact)
 }
 
 fn lower_hex_array<const N: usize>(value: &str) -> Result<[u8; N], Denial> {

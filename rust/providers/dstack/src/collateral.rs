@@ -53,6 +53,7 @@ pub struct PinnedCollateral {
     inner: QuoteCollateralV3,
     fmspc: String,
     issued_at_ms: u64,
+    root_crl_issued_at_ms: u64,
     not_before_ms: u64,
     not_after_ms: u64,
 }
@@ -62,6 +63,7 @@ impl core::fmt::Debug for PinnedCollateral {
         f.debug_struct("PinnedCollateral")
             .field("fmspc", &self.fmspc)
             .field("issued_at_ms", &self.issued_at_ms)
+            .field("root_crl_issued_at_ms", &self.root_crl_issued_at_ms)
             .field("not_before_ms", &self.not_before_ms)
             .field("not_after_ms", &self.not_after_ms)
             .finish_non_exhaustive()
@@ -122,6 +124,7 @@ impl PinnedCollateral {
             inner,
             fmspc,
             issued_at_ms,
+            root_crl_issued_at_ms: root_crl_window.0,
             not_before_ms,
             not_after_ms,
         })
@@ -153,6 +156,14 @@ impl PinnedCollateral {
     /// set this freshness floor.
     pub fn issued_at_ms(&self) -> u64 {
         self.issued_at_ms
+    }
+
+    /// `thisUpdate` time of the Intel Root CA CRL. Excluded from
+    /// [`Self::issued_at_ms`] because Intel issues it on a much longer cadence,
+    /// but exposed so policies can enforce an emergency floor via
+    /// `minRootCrlIssuedMs`.
+    pub fn root_crl_issued_at_ms(&self) -> u64 {
+        self.root_crl_issued_at_ms
     }
 
     /// Latest `issueDate` / `thisUpdate` / `notBefore` across the documents.
@@ -202,16 +213,36 @@ fn time_ms(time: &Time) -> Result<u64, Denial> {
 }
 
 /// DER of the first `CERTIFICATE` block in a PEM bundle (the PCK leaf).
+/// Allows multiple chained certificate blocks separated only by ASCII
+/// whitespace (and an optional trailing C-string NUL terminator emitted by
+/// Intel quotes), rejecting any other content outside the PEM blocks.
 pub(crate) fn first_pem_certificate(pem: &str) -> Result<Vec<u8>, Denial> {
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";
-    let start = pem.find(BEGIN).ok_or(Denial::Malformed)? + BEGIN.len();
-    let end = pem[start..].find(END).ok_or(Denial::Malformed)? + start;
-    let body = pem[start..end]
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .collect::<Vec<u8>>();
-    STANDARD.decode(body).map_err(|_| Denial::Malformed)
+    let mut rest = pem.strip_suffix('\0').unwrap_or(pem);
+    let mut first = None;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if rest.is_empty() {
+            break;
+        }
+        let after_begin = rest.strip_prefix(BEGIN).ok_or(Denial::Malformed)?;
+        let end_idx = after_begin.find(END).ok_or(Denial::Malformed)?;
+        let block = &after_begin[..end_idx];
+        if block.contains(BEGIN) {
+            return Err(Denial::Malformed);
+        }
+        let body = block
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect::<Vec<u8>>();
+        let decoded = STANDARD.decode(body).map_err(|_| Denial::Malformed)?;
+        if first.is_none() {
+            first = Some(decoded);
+        }
+        rest = &after_begin[end_idx + END.len()..];
+    }
+    first.ok_or(Denial::Malformed)
 }
 
 fn crl_window(der: &[u8]) -> Result<(u64, u64), Denial> {
@@ -234,6 +265,44 @@ mod tests {
         assert_eq!(rfc3339_ms("1960-01-01T00:00:00Z"), Err(Denial::Malformed));
         assert_eq!(PinnedCollateral::from_json(b"{}"), Err(Denial::Malformed));
         assert_eq!(PinnedCollateral::from_json(b"[]"), Err(Denial::Malformed));
+    }
+
+    #[test]
+    fn first_pem_certificate_rejects_non_whitespace_outside_blocks() {
+        let cert1 = "-----BEGIN CERTIFICATE-----\nAQI=\n-----END CERTIFICATE-----";
+        let cert2 = "-----BEGIN CERTIFICATE-----\nAwQ=\n-----END CERTIFICATE-----";
+        assert_eq!(first_pem_certificate(cert1), Ok(vec![1, 2]));
+        assert_eq!(
+            first_pem_certificate(&format!("\n  {cert1}\r\n{cert2}\n\0")),
+            Ok(vec![1, 2])
+        );
+        assert_eq!(
+            first_pem_certificate(&format!("garbage\n{cert1}")),
+            Err(Denial::Malformed)
+        );
+        assert_eq!(
+            first_pem_certificate(&format!("{cert1}\ntrailing")),
+            Err(Denial::Malformed)
+        );
+        assert_eq!(
+            first_pem_certificate(&format!("{cert1}\nbetween\n{cert2}")),
+            Err(Denial::Malformed)
+        );
+        assert_eq!(
+            first_pem_certificate(&format!("{cert1}\n\0\n{cert2}")),
+            Err(Denial::Malformed)
+        );
+        assert_eq!(first_pem_certificate("   \n"), Err(Denial::Malformed));
+        assert_eq!(
+            first_pem_certificate(&format!(
+                "{cert1}\n-----BEGIN CERTIFICATE-----\nnot-b64!\n-----END CERTIFICATE-----"
+            )),
+            Err(Denial::Malformed)
+        );
+        assert_eq!(
+            first_pem_certificate(&format!("{cert1}\n{cert2}\0\0")),
+            Err(Denial::Malformed)
+        );
     }
 
     impl PartialEq for PinnedCollateral {

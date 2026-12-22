@@ -104,7 +104,7 @@ impl EvidenceVerifier for DstackSubjectKeyV0Verifier {
         }
         // Link 1 is recovered by the relation (it needs the parent's app_id);
         // here it must at least be a well-formed low-S link in dstack's range.
-        chain::recover_link(&link1, &[0; 32])?;
+        chain::validate_link(&link1)?;
         let signature = parsed.signature.decode_with_limit(80)?;
         chain::verify_der_low_s(
             &public_key,

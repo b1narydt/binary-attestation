@@ -6,6 +6,7 @@
 //! | Role | Provider / relation | Media type |
 //! |---|---|---|
 //! | GPU CC evidence (NRAS EAT/JWT) | [`NVIDIA_CC_V0_PROVIDER`] | [`NVIDIA_CC_V0_NRAS_EAT_MEDIA_TYPE`] |
+//! | GPU CC evidence (RFC 9711 NRAS detached EAT) | [`NVIDIA_CC_V0_PROVIDER`] | [`NVIDIA_CC_V0_NRAS_DETACHED_EAT_MEDIA_TYPE`] |
 //! | GPU CC evidence (local SPDM quote) | [`NVIDIA_CC_V0_PROVIDER`] | [`NVIDIA_CC_V0_SPDM_QUOTE_MEDIA_TYPE`] |
 //! | Dual-TEE binding edge | [`DSTACK_TDX_NVIDIA_CC_RELATION`] | none (edge evidence must be absent) |
 //! | Snapshot policy artifact | [`NVIDIA_CC_V0_PROVIDER`] | [`NVIDIA_POLICY_ARTIFACT_MEDIA_TYPE`] |
@@ -39,6 +40,6 @@ pub use policy::{
     NvidiaTopologyRequirementV1,
 };
 pub use verifier::{
-    NVIDIA_CC_V0_NRAS_EAT_MEDIA_TYPE, NVIDIA_CC_V0_PROVIDER, NVIDIA_CC_V0_SPDM_QUOTE_MEDIA_TYPE,
-    NvidiaCcV0Verifier,
+    NVIDIA_CC_V0_NRAS_DETACHED_EAT_MEDIA_TYPE, NVIDIA_CC_V0_NRAS_EAT_MEDIA_TYPE,
+    NVIDIA_CC_V0_PROVIDER, NVIDIA_CC_V0_SPDM_QUOTE_MEDIA_TYPE, NvidiaCcV0Verifier,
 };

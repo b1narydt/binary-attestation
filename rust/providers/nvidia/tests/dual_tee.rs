@@ -474,3 +474,107 @@ fn dual_tee_snapshot_plugins_require_both_artifacts() {
         Some(Denial::PolicyUnknown)
     );
 }
+
+#[test]
+fn dual_tee_real_dstack_tdx_with_rfc9711_nras_v4_detached_eat() {
+    let key = p384_signing_key(0x79);
+    let mut nvidia_policy = live_nras_v4_h100_policy(&key);
+    nvidia_policy.min_collateral_issued_ms =
+        U64Decimal::new(&DSTACK_MIN_COLLATERAL_MS.to_string()).unwrap();
+
+    let (
+        challenge,
+        snapshot,
+        cpu_verifier,
+        child_verifier,
+        child_rel,
+        cpu_policy,
+        cpu_component,
+        child_component,
+    ) = real_dstack_probe_and_plugins(&nvidia_policy);
+
+    let binding = challenge.binding_digest().expect("binding");
+    let nonce_hex = expected_nonce_hex(&binding, NonceBindingMode::Bcap1ProviderSha256);
+
+    let mut submod = live_nras_v4_h100_submod(&nonce_hex, "GPU-dual-detached-0", None);
+    submod["iat"] = json!(DSTACK_IAT_SECS);
+    submod["nbf"] = json!(DSTACK_IAT_SECS);
+    submod["exp"] = json!(DSTACK_EXP_SECS);
+    let header = jws_header("ES384", TEST_KID_ES384);
+    let submod_jwt = String::from_utf8(sign_jws_es384(&header, &submod, &key)).expect("submod jwt");
+    let submod_digest = hex_encode(&Sha256::digest(submod_jwt.as_bytes()));
+    let overall = json!({
+        "iss": TEST_ISSUER,
+        "iat": DSTACK_IAT_SECS,
+        "nbf": DSTACK_IAT_SECS,
+        "exp": DSTACK_EXP_SECS,
+        "eat_nonce": nonce_hex,
+        "x-nvidia-overall-att-result": true,
+        "submods": {
+            "GPU-0": ["DIGEST", ["SHA-256", submod_digest]]
+        }
+    });
+    let overall_jwt =
+        String::from_utf8(sign_jws_es384(&header, &overall, &key)).expect("overall jwt");
+    let detached_bytes =
+        serde_json::to_vec(&json!([["JWT", overall_jwt], { "GPU-0": submod_jwt }])).unwrap();
+    let gpu_component = nras_detached_component("nvidia-gpu-0", &detached_bytes);
+
+    let gpu_trust = nvidia_policy.compile_trust().expect("gpu trust");
+    let gpu_verifier = NvidiaCcV0Verifier::new(gpu_trust.clone());
+    let gpu_policy = Arc::new(NvidiaGpuPolicyEvaluator::new(gpu_trust, &snapshot));
+
+    let cpu_claim = cpu_verifier
+        .verify(&cpu_component, binding, DSTACK_NOW_MS)
+        .expect("real TDX quote verifies");
+    let child_claim = child_verifier
+        .verify(&child_component, binding, DSTACK_NOW_MS)
+        .expect("real subject-key verifies");
+    let gpu_claim = gpu_verifier
+        .verify(&gpu_component, binding, DSTACK_NOW_MS)
+        .expect("RFC 9711 detached EAT verifies");
+    assert_eq!(
+        gpu_claim.platform.get("evidence_format"),
+        Some(&json!("nras-detached-eat"))
+    );
+
+    let child_edge = EvidenceBindingEdge {
+        relation: DSTACK_SUBJECT_KEY_BRC100_RELATION.to_owned(),
+        parent_component_id: "dstack-cvm".to_owned(),
+        child_component_id: "dstack-subject-key".to_owned(),
+        evidence: None,
+    };
+    child_rel
+        .verify(
+            &cpu_claim,
+            &child_claim,
+            &child_edge,
+            binding,
+            DSTACK_NOW_MS,
+        )
+        .expect("subject-key edge verifies");
+
+    let dual_edge = EvidenceBindingEdge {
+        relation: DSTACK_TDX_NVIDIA_CC_RELATION.to_owned(),
+        parent_component_id: "dstack-cvm".to_owned(),
+        child_component_id: "nvidia-gpu-0".to_owned(),
+        evidence: None,
+    };
+    DstackTdxNvidiaCcRelation::new()
+        .verify(&cpu_claim, &gpu_claim, &dual_edge, binding, DSTACK_NOW_MS)
+        .expect("dual-TEE edge verifies");
+
+    let dual_policy = DualTeePolicyEvaluator::new(cpu_policy, gpu_policy, true);
+    let decision = dual_policy
+        .evaluate(
+            &challenge,
+            &[cpu_claim, child_claim, gpu_claim],
+            &snapshot,
+            DSTACK_NOW_MS,
+        )
+        .expect("dual-TEE policy allows real TDX + RFC 9711 detached EAT");
+    assert_eq!(
+        decision.subject_binding,
+        format!("{DSTACK_SUBJECT_KEY_BRC100_RELATION}+{DSTACK_TDX_NVIDIA_CC_RELATION}")
+    );
+}

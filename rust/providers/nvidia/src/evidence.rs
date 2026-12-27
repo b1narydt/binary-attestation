@@ -1,9 +1,10 @@
 //! Parsing and shared policy verification for:
 //!
 //! 1. **NRAS EAT/JWT claims** (`application/vnd.nvidia.nras.eat+jwt;version=1`)
-//! 2. **Local SPDM/GPU-quote envelopes** (`application/vnd.nvidia.spdm-cc-quote+json;version=1`)
+//! 2. **RFC 9711 NRAS detached EAT bundles** (`application/vnd.nvidia.nras.detached-eat+json;version=1`)
+//! 3. **Local SPDM/GPU-quote envelopes** (`application/vnd.nvidia.spdm-cc-quote+json;version=1`)
 //!
-//! Both formats normalize into [`NormalizedGpuReport`] and flow through the
+//! All formats normalize into [`NormalizedGpuReport`] and flow through the
 //! exact same fail-closed validation rules against [`NvidiaGpuTrust`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,11 +13,11 @@ use binary_attestation_core::{
     B64Url, Denial, U64Decimal, VerifiedComponent, constant_time_eq, jcs_bytes, validate_text,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 
 use crate::{
     NVIDIA_CC_V0_PROVIDER,
-    crypto::{JwsAlgorithm, verify_x509_chain_and_signature},
+    crypto::{JwsAlgorithm, verify_jws_compact, verify_x509_chain_and_signature},
     hex,
     policy::NvidiaGpuTrust,
 };
@@ -43,6 +44,8 @@ pub(crate) struct NormalizedGpuDevice {
     pub(crate) driver_version: Option<String>,
     pub(crate) driver_digest: Option<String>,
     pub(crate) rim_digest: String,
+    #[serde(skip_serializing)]
+    pub(crate) rim_digest_from_claim: bool,
     pub(crate) ocsp_status: String,
     pub(crate) nvlink_clique_id: Option<String>,
     pub(crate) topology_mode: Option<String>,
@@ -65,7 +68,7 @@ pub(crate) struct NormalizedGpuReport {
 }
 
 // ---------------------------------------------------------------------------
-// NRAS EAT/JWT claims
+// NRAS EAT/JWT & RFC 9711 detached EAT claims
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +77,12 @@ struct NrasCertChainClaim {
     status: Option<String>,
     #[serde(rename = "x-nvidia-cert-ocsp-status", alias = "ocsp-status")]
     ocsp_status: Option<String>,
+    #[serde(rename = "x-nvidia-cert-ocsp-response-valid")]
+    ocsp_response_valid: Option<bool>,
+    #[serde(rename = "x-nvidia-cert-ocsp-nonce-matches")]
+    ocsp_nonce_matches: Option<bool>,
+    #[serde(rename = "x-nvidia-cert-revocation-reason")]
+    revocation_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,6 +109,38 @@ struct NrasGpuSubmod {
     rim_signature_verified: Option<bool>,
     #[serde(rename = "x-nvidia-gpu-rim-fetched")]
     rim_fetched: Option<bool>,
+    #[serde(rename = "x-nvidia-gpu-attestation-report-parsed")]
+    attestation_report_parsed: Option<bool>,
+    #[serde(rename = "x-nvidia-gpu-attestation-report-nonce-match")]
+    attestation_report_nonce_match: Option<bool>,
+    #[serde(rename = "x-nvidia-gpu-attestation-report-signature-verified")]
+    attestation_report_signature_verified: Option<bool>,
+    #[serde(rename = "x-nvidia-gpu-attestation-report-cert-chain-fwid-match")]
+    attestation_report_cert_chain_fwid_match: Option<bool>,
+    #[serde(rename = "x-nvidia-gpu-driver-rim-fetched")]
+    driver_rim_fetched: Option<bool>,
+    #[serde(rename = "x-nvidia-gpu-driver-rim-schema-validated")]
+    driver_rim_schema_validated: Option<bool>,
+    #[serde(rename = "x-nvidia-gpu-driver-rim-signature-verified")]
+    driver_rim_signature_verified: Option<bool>,
+    #[serde(rename = "x-nvidia-gpu-driver-rim-version-match")]
+    driver_rim_version_match: Option<bool>,
+    #[serde(rename = "x-nvidia-gpu-driver-rim-measurements-available")]
+    driver_rim_measurements_available: Option<bool>,
+    #[serde(rename = "x-nvidia-gpu-vbios-rim-fetched")]
+    vbios_rim_fetched: Option<bool>,
+    #[serde(rename = "x-nvidia-gpu-vbios-rim-schema-validated")]
+    vbios_rim_schema_validated: Option<bool>,
+    #[serde(rename = "x-nvidia-gpu-vbios-rim-signature-verified")]
+    vbios_rim_signature_verified: Option<bool>,
+    #[serde(rename = "x-nvidia-gpu-vbios-rim-version-match")]
+    vbios_rim_version_match: Option<bool>,
+    #[serde(rename = "x-nvidia-gpu-vbios-rim-measurements-available")]
+    vbios_rim_measurements_available: Option<bool>,
+    #[serde(rename = "x-nvidia-gpu-vbios-index-no-conflict")]
+    vbios_index_no_conflict: Option<bool>,
+    #[serde(rename = "x-nvidia-mismatch-opaque-data-records")]
+    mismatch_opaque_data_records: Option<Vec<serde_json::Value>>,
     #[serde(rename = "x-nvidia-gpu-vbios-version", alias = "vbios_version")]
     vbios_version: Option<String>,
     #[serde(rename = "x-nvidia-gpu-vbios-rim-digest", alias = "vbios_digest")]
@@ -110,7 +151,10 @@ struct NrasGpuSubmod {
     driver_digest: Option<String>,
     #[serde(rename = "x-nvidia-gpu-rim-digest", alias = "rim_digest")]
     rim_digest: Option<String>,
-    #[serde(rename = "x-nvidia-gpu-attestation-cert-chain")]
+    #[serde(
+        rename = "x-nvidia-gpu-attestation-report-cert-chain",
+        alias = "x-nvidia-gpu-attestation-cert-chain"
+    )]
     attestation_cert_chain: Option<NrasCertChainClaim>,
     #[serde(rename = "x-nvidia-gpu-driver-rim-cert-chain")]
     driver_rim_cert_chain: Option<NrasCertChainClaim>,
@@ -124,6 +168,75 @@ struct NrasGpuSubmod {
     nvswitch_count: Option<u32>,
     #[serde(default)]
     advisories: Vec<String>,
+}
+
+impl NrasGpuSubmod {
+    /// Checks all live NRAS v3/v4 report and split driver/VBIOS RIM boolean
+    /// claims, failing closed whenever any present check is `false` or opaque
+    /// measurement mismatches are reported.
+    fn check_live_nras_claims(&self) -> Result<(), Denial> {
+        if self.arch_check == Some(false) {
+            return Err(Denial::MeasurementMismatch);
+        }
+        if self.rim_fetched == Some(false)
+            || self.driver_rim_fetched == Some(false)
+            || self.vbios_rim_fetched == Some(false)
+        {
+            return Err(Denial::EndorsementsMissing);
+        }
+        if self.attestation_report_parsed == Some(false) {
+            return Err(Denial::Malformed);
+        }
+        if self.attestation_report_nonce_match == Some(false) {
+            return Err(Denial::BindingMismatch);
+        }
+        if self.attestation_report_signature_verified == Some(false)
+            || self.driver_rim_signature_verified == Some(false)
+            || self.vbios_rim_signature_verified == Some(false)
+        {
+            return Err(Denial::SignatureInvalid);
+        }
+        if self.attestation_report_cert_chain_fwid_match == Some(false)
+            || self.driver_rim_schema_validated == Some(false)
+            || self.driver_rim_version_match == Some(false)
+            || self.driver_rim_measurements_available == Some(false)
+            || self.vbios_rim_schema_validated == Some(false)
+            || self.vbios_rim_version_match == Some(false)
+            || self.vbios_rim_measurements_available == Some(false)
+            || self.vbios_index_no_conflict == Some(false)
+        {
+            return Err(Denial::MeasurementMismatch);
+        }
+        if self
+            .mismatch_opaque_data_records
+            .as_ref()
+            .is_some_and(|records| !records.is_empty())
+        {
+            return Err(Denial::MeasurementMismatch);
+        }
+        Ok(())
+    }
+
+    /// Returns `true` iff all live NRAS v3/v4 report and split driver/VBIOS RIM
+    /// verification claims are affirmatively `true`.
+    fn has_full_nras_split_rim_verification(&self) -> bool {
+        self.arch_check == Some(true)
+            && self.attestation_report_parsed != Some(false)
+            && self.attestation_report_nonce_match == Some(true)
+            && self.attestation_report_signature_verified == Some(true)
+            && self.attestation_report_cert_chain_fwid_match == Some(true)
+            && self.driver_rim_fetched == Some(true)
+            && self.driver_rim_schema_validated == Some(true)
+            && self.driver_rim_signature_verified == Some(true)
+            && self.driver_rim_version_match == Some(true)
+            && self.driver_rim_measurements_available == Some(true)
+            && self.vbios_rim_fetched == Some(true)
+            && self.vbios_rim_schema_validated == Some(true)
+            && self.vbios_rim_signature_verified == Some(true)
+            && self.vbios_rim_version_match == Some(true)
+            && self.vbios_rim_measurements_available == Some(true)
+            && self.vbios_index_no_conflict == Some(true)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,6 +272,31 @@ struct NrasEatPayload {
     top_level_gpu: NrasGpuSubmod,
 }
 
+#[derive(Debug, Deserialize)]
+struct NrasDetachedOverallPayload {
+    iss: String,
+    iat: u64,
+    #[serde(default)]
+    nbf: Option<u64>,
+    exp: u64,
+    eat_nonce: String,
+    #[serde(rename = "x-nvidia-overall-att-result")]
+    overall_att_result: Option<bool>,
+    submods: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NrasDetachedSubmodPayload {
+    iss: String,
+    iat: u64,
+    #[serde(default)]
+    nbf: Option<u64>,
+    exp: u64,
+    eat_nonce: String,
+    #[serde(flatten)]
+    gpu: NrasGpuSubmod,
+}
+
 fn seconds_to_ms(secs: u64) -> Result<u64, Denial> {
     if secs > MAX_CLOCK_SECONDS {
         return Err(Denial::Malformed);
@@ -166,7 +304,64 @@ fn seconds_to_ms(secs: u64) -> Result<u64, Denial> {
     secs.checked_mul(1_000).ok_or(Denial::Malformed)
 }
 
+fn check_temporal_window(
+    issued_at_ms: u64,
+    not_before_ms: Option<u64>,
+    expires_at_ms: u64,
+    now_ms: u64,
+    trust: &NvidiaGpuTrust,
+) -> Result<(), Denial> {
+    if issued_at_ms >= expires_at_ms {
+        return Err(Denial::Malformed);
+    }
+    if issued_at_ms < trust.min_collateral_issued_ms
+        || issued_at_ms > now_ms.saturating_add(trust.max_clock_skew_ms)
+        || now_ms.saturating_sub(issued_at_ms) > trust.max_collateral_age_ms
+        || now_ms >= expires_at_ms
+    {
+        return Err(Denial::EndorsementsStale);
+    }
+    if let Some(nbf_ms) = not_before_ms
+        && now_ms.saturating_add(trust.max_clock_skew_ms) < nbf_ms
+    {
+        return Err(Denial::EndorsementsStale);
+    }
+    Ok(())
+}
+
+fn infer_architecture_from_hwmodel(hwmodel_upper: &str) -> Option<&'static str> {
+    if hwmodel_upper.starts_with("GH100")
+        || hwmodel_upper.starts_with("H100")
+        || hwmodel_upper.starts_with("H200")
+    {
+        Some("HOPPER")
+    } else if hwmodel_upper.starts_with("GB100")
+        || hwmodel_upper.starts_with("GB200")
+        || hwmodel_upper.starts_with("GB300")
+        || hwmodel_upper.starts_with("B100")
+        || hwmodel_upper.starts_with("B200")
+        || hwmodel_upper.starts_with("B300")
+    {
+        Some("BLACKWELL")
+    } else {
+        None
+    }
+}
+
 fn cert_chain_status(chain: &NrasCertChainClaim, require_ocsp: bool) -> Result<String, Denial> {
+    if chain
+        .revocation_reason
+        .as_deref()
+        .is_some_and(|r| !r.is_empty())
+    {
+        return Err(Denial::Revoked);
+    }
+    if chain.ocsp_nonce_matches == Some(false) {
+        return Err(Denial::BindingMismatch);
+    }
+    if chain.ocsp_response_valid == Some(false) {
+        return Err(Denial::RootUntrusted);
+    }
     if let Some(status) = &chain.status {
         let lower = status.to_ascii_lowercase();
         if lower == "revoked" {
@@ -203,27 +398,31 @@ fn cert_chain_status(chain: &NrasCertChainClaim, require_ocsp: bool) -> Result<S
     }
 }
 
+struct DetachedNormalizationContext {
+    allow_nras_verified_rim_without_digest: bool,
+    submod_jwt_sha256: String,
+}
+
 fn normalize_nras_submod(
     device_id: String,
     submod: NrasGpuSubmod,
     require_ocsp: bool,
+    detached_ctx: Option<DetachedNormalizationContext>,
 ) -> Result<NormalizedGpuDevice, Denial> {
     validate_text(&device_id)?;
-    if submod.arch_check == Some(false) {
-        return Err(Denial::MeasurementMismatch);
-    }
-    if submod.rim_fetched == Some(false) {
-        return Err(Denial::EndorsementsMissing);
-    }
-    let architecture = submod
-        .architecture
-        .ok_or(Denial::Malformed)?
-        .to_ascii_uppercase();
+    submod.check_live_nras_claims()?;
+
+    let model_upper = submod.model.as_deref().map(str::to_ascii_uppercase);
+    let architecture = match submod.architecture.as_deref() {
+        Some(arch) => arch.to_ascii_uppercase(),
+        None => model_upper
+            .as_deref()
+            .and_then(infer_architecture_from_hwmodel)
+            .ok_or(Denial::Malformed)?
+            .to_owned(),
+    };
     validate_text(&architecture)?;
-    let model = submod
-        .model
-        .unwrap_or_else(|| architecture.clone())
-        .to_ascii_uppercase();
+    let model = model_upper.unwrap_or_else(|| architecture.clone());
     validate_text(&model)?;
     if let Some(bp) = &submod.board_part {
         validate_text(bp)?;
@@ -231,12 +430,11 @@ fn normalize_nras_submod(
     if let Some(uuid) = &submod.uuid {
         validate_text(uuid)?;
     }
-    let cc_mode = submod
-        .cc_mode
-        .map_or_else(|| "MISSING".to_owned(), |m| m.as_cc_mode());
+
     let debug_status = submod
         .dbgstat
-        .map_or_else(|| "missing".to_owned(), |s| s.to_ascii_lowercase());
+        .as_deref()
+        .map_or_else(|| "missing".to_owned(), str::to_ascii_lowercase);
     let secboot = submod.secboot.ok_or(Denial::Malformed)?;
     let rim_matched = match submod.measres.as_deref() {
         Some(res) => matches!(
@@ -245,12 +443,46 @@ fn normalize_nras_submod(
         ),
         None => return Err(Denial::Malformed),
     };
-    let rim_signature_verified = submod.rim_signature_verified.unwrap_or(true);
-    let rim_digest = submod
+    let rim_signature_verified = submod.rim_signature_verified.unwrap_or(true)
+        && submod.driver_rim_signature_verified.unwrap_or(true)
+        && submod.vbios_rim_signature_verified.unwrap_or(true);
+
+    // Live NRAS v3/v4 detached EAT tokens only attest CC-enabled Hopper/Blackwell
+    // GPUs and commonly omit `x-nvidia-gpu-cc-mode`. Only infer `"ON"` on
+    // detached EAT when every required hardware attestation check succeeded;
+    // keep strict rejection on single-JWT tokens where `cc_mode` is missing.
+    let cc_mode = match &submod.cc_mode {
+        Some(mode) => mode.as_cc_mode(),
+        None if detached_ctx.is_some()
+            && secboot
+            && rim_matched
+            && matches!(debug_status.as_str(), "disabled" | "disabled-by-default")
+            && submod.arch_check == Some(true)
+            && submod.attestation_report_signature_verified == Some(true) =>
+        {
+            "ON".to_owned()
+        }
+        None => "MISSING".to_owned(),
+    };
+
+    let explicit_rim_digest = submod
         .rim_digest
+        .clone()
         .or_else(|| submod.driver_digest.clone())
-        .or_else(|| submod.vbios_digest.clone())
-        .ok_or(Denial::Malformed)?;
+        .or_else(|| submod.vbios_digest.clone());
+    let (rim_digest, rim_digest_from_claim) = match explicit_rim_digest {
+        Some(digest) => (digest, true),
+        None => match detached_ctx {
+            Some(ctx)
+                if ctx.allow_nras_verified_rim_without_digest
+                    && rim_matched
+                    && submod.has_full_nras_split_rim_verification() =>
+            {
+                (ctx.submod_jwt_sha256, false)
+            }
+            _ => return Err(Denial::Malformed),
+        },
+    };
 
     let mut ocsp_status = if require_ocsp {
         "missing".to_owned()
@@ -301,6 +533,7 @@ fn normalize_nras_submod(
         driver_version: submod.driver_version,
         driver_digest: submod.driver_digest,
         rim_digest,
+        rim_digest_from_claim,
         ocsp_status,
         nvlink_clique_id: submod.nvlink_clique_id,
         topology_mode: submod.topology_mode.map(|s| s.to_ascii_uppercase()),
@@ -337,7 +570,12 @@ pub(crate) fn parse_nras_eat_payload(
                 return Err(Denial::ResourceLimit);
             }
             for (device_id, submod) in submods {
-                gpus.push(normalize_nras_submod(device_id, submod, require_ocsp)?);
+                gpus.push(normalize_nras_submod(
+                    device_id,
+                    submod,
+                    require_ocsp,
+                    None,
+                )?);
             }
         }
         None => {
@@ -345,6 +583,7 @@ pub(crate) fn parse_nras_eat_payload(
                 "GPU-0".to_owned(),
                 payload.top_level_gpu,
                 require_ocsp,
+                None,
             )?);
         }
     }
@@ -363,6 +602,204 @@ pub(crate) fn parse_nras_eat_payload(
         issued_at_ms,
         not_before_ms,
         expires_at_ms,
+        overall_result,
+        ocsp_status,
+        gpus,
+    })
+}
+
+/// Verifies an RFC 9711 `["DIGEST", [alg, hex_digest]]` submod entry against
+/// the raw UTF-8 bytes of the detached compact JWT string.
+fn verify_detached_submod_digest(
+    entry: &serde_json::Value,
+    raw_submod_jwt: &str,
+) -> Result<String, Denial> {
+    let outer = entry.as_array().ok_or(Denial::Malformed)?;
+    if outer.len() != 2 || outer[0].as_str() != Some("DIGEST") {
+        return Err(Denial::Malformed);
+    }
+    let inner = outer[1].as_array().ok_or(Denial::Malformed)?;
+    if inner.len() != 2 {
+        return Err(Denial::Malformed);
+    }
+    let alg = inner[0].as_str().ok_or(Denial::Malformed)?;
+    let expected_hex = inner[1].as_str().ok_or(Denial::Malformed)?;
+    if !hex::is_valid_digest_hex(expected_hex) {
+        return Err(Denial::Malformed);
+    }
+
+    let sha256_hex = hex::encode(&Sha256::digest(raw_submod_jwt.as_bytes()));
+    let computed_hex = match alg {
+        "SHA-256" | "SHA256" => {
+            if expected_hex.len() != 64 {
+                return Err(Denial::Malformed);
+            }
+            sha256_hex.clone()
+        }
+        "SHA-384" | "SHA384" => {
+            if expected_hex.len() != 96 {
+                return Err(Denial::Malformed);
+            }
+            hex::encode(&Sha384::digest(raw_submod_jwt.as_bytes()))
+        }
+        _ => return Err(Denial::Malformed),
+    };
+
+    if !constant_time_eq(computed_hex.as_bytes(), expected_hex.as_bytes()) {
+        return Err(Denial::BindingMismatch);
+    }
+    Ok(sha256_hex)
+}
+
+/// Verifies and parses an RFC 9711 NVIDIA NRAS v3/v4 detached EAT JSON bundle:
+///
+/// ```json
+/// [
+///   ["JWT", "<overall_jwt>"],
+///   {
+///     "GPU-0": "<gpu_0_jwt>",
+///     "GPU-1": "<gpu_1_jwt>"
+///   }
+/// ]
+/// ```
+///
+/// Both the overall JWT and every detached GPU submod JWT are verified against
+/// `trust.pinned_jwks`, every detached token is digest-verified against the
+/// overall JWT's `submods` digest map in constant time, and issuer, nonce, and
+/// temporal validity are enforced on both the overall token and every submod.
+pub(crate) fn verify_and_parse_nras_detached_eat(
+    evidence_bytes: &[u8],
+    trust: &NvidiaGpuTrust,
+    now_ms: u64,
+) -> Result<NormalizedGpuReport, Denial> {
+    let root: serde_json::Value =
+        serde_json::from_slice(evidence_bytes).map_err(|_| Denial::Malformed)?;
+    let root_arr = root.as_array().ok_or(Denial::Malformed)?;
+    if root_arr.len() != 2 {
+        return Err(Denial::Malformed);
+    }
+
+    let overall_entry = root_arr[0].as_array().ok_or(Denial::Malformed)?;
+    if overall_entry.len() != 2 || overall_entry[0].as_str() != Some("JWT") {
+        return Err(Denial::Malformed);
+    }
+    let overall_jwt = overall_entry[1].as_str().ok_or(Denial::Malformed)?;
+
+    let detached_obj = root_arr[1].as_object().ok_or(Denial::Malformed)?;
+    if detached_obj.is_empty() {
+        return Err(Denial::ComponentMissing);
+    }
+    if detached_obj.len() > MAX_SPDM_GPUS {
+        return Err(Denial::ResourceLimit);
+    }
+    let mut detached_tokens: BTreeMap<String, String> = BTreeMap::new();
+    for (device_id, val) in detached_obj {
+        validate_text(device_id)?;
+        let jwt_str = val.as_str().ok_or(Denial::Malformed)?;
+        detached_tokens.insert(device_id.clone(), jwt_str.to_owned());
+    }
+
+    let (_overall_header, overall_payload_bytes) =
+        verify_jws_compact(overall_jwt.as_bytes(), &trust.pinned_jwks)?;
+    let overall: NrasDetachedOverallPayload =
+        serde_json::from_slice(&overall_payload_bytes).map_err(|_| Denial::Malformed)?;
+    validate_text(&overall.iss)?;
+    validate_text(&overall.eat_nonce)?;
+    if !trust.allowed_issuers.contains(&overall.iss) {
+        return Err(Denial::RootUntrusted);
+    }
+    let mut min_issued_at_ms = seconds_to_ms(overall.iat)?;
+    let mut max_not_before_ms = overall.nbf.map(seconds_to_ms).transpose()?;
+    let mut min_expires_at_ms = seconds_to_ms(overall.exp)?;
+    check_temporal_window(
+        min_issued_at_ms,
+        max_not_before_ms,
+        min_expires_at_ms,
+        now_ms,
+        trust,
+    )?;
+
+    if overall.submods.is_empty() {
+        return Err(Denial::ComponentMissing);
+    }
+    if overall.submods.len() > MAX_SPDM_GPUS {
+        return Err(Denial::ResourceLimit);
+    }
+    for device_id in overall.submods.keys() {
+        if !detached_tokens.contains_key(device_id) {
+            return Err(Denial::ComponentMissing);
+        }
+    }
+    for device_id in detached_tokens.keys() {
+        if !overall.submods.contains_key(device_id) {
+            return Err(Denial::BindingMismatch);
+        }
+    }
+
+    let mut gpus = Vec::with_capacity(overall.submods.len());
+    for (device_id, digest_entry) in overall.submods {
+        let raw_submod_jwt = detached_tokens
+            .get(&device_id)
+            .ok_or(Denial::ComponentMissing)?;
+        let submod_jwt_sha256 = verify_detached_submod_digest(&digest_entry, raw_submod_jwt)?;
+
+        let (_sub_header, sub_payload_bytes) =
+            verify_jws_compact(raw_submod_jwt.as_bytes(), &trust.pinned_jwks)?;
+        let sub: NrasDetachedSubmodPayload =
+            serde_json::from_slice(&sub_payload_bytes).map_err(|_| Denial::Malformed)?;
+        validate_text(&sub.iss)?;
+        validate_text(&sub.eat_nonce)?;
+        if sub.iss != overall.iss || !trust.allowed_issuers.contains(&sub.iss) {
+            return Err(Denial::RootUntrusted);
+        }
+        if sub.eat_nonce.len() != overall.eat_nonce.len()
+            || !constant_time_eq(sub.eat_nonce.as_bytes(), overall.eat_nonce.as_bytes())
+        {
+            return Err(Denial::BindingMismatch);
+        }
+
+        let sub_iat_ms = seconds_to_ms(sub.iat)?;
+        let sub_nbf_ms = sub.nbf.map(seconds_to_ms).transpose()?;
+        let sub_exp_ms = seconds_to_ms(sub.exp)?;
+        check_temporal_window(sub_iat_ms, sub_nbf_ms, sub_exp_ms, now_ms, trust)?;
+
+        min_issued_at_ms = min_issued_at_ms.min(sub_iat_ms);
+        min_expires_at_ms = min_expires_at_ms.min(sub_exp_ms);
+        if let Some(nbf) = sub_nbf_ms {
+            max_not_before_ms = Some(max_not_before_ms.map_or(nbf, |cur| cur.max(nbf)));
+        }
+
+        gpus.push(normalize_nras_submod(
+            device_id,
+            sub.gpu,
+            trust.require_cert_chain_ocsp_valid,
+            Some(DetachedNormalizationContext {
+                allow_nras_verified_rim_without_digest: trust
+                    .allow_nras_verified_rim_without_digest,
+                submod_jwt_sha256,
+            }),
+        )?);
+    }
+
+    let overall_result = match overall.overall_att_result {
+        Some(true) => "PASS".to_owned(),
+        Some(false) => "FAIL".to_owned(),
+        None => "UNKNOWN".to_owned(),
+    };
+    let ocsp_status = if gpus.iter().all(|g| g.ocsp_status == "good") {
+        "good".to_owned()
+    } else {
+        gpus.first()
+            .map_or_else(|| "unknown".to_owned(), |g| g.ocsp_status.clone())
+    };
+
+    Ok(NormalizedGpuReport {
+        evidence_format: "nras-detached-eat",
+        issuer: overall.iss,
+        nonce_hex: overall.eat_nonce,
+        issued_at_ms: min_issued_at_ms,
+        not_before_ms: max_not_before_ms,
+        expires_at_ms: min_expires_at_ms,
         overall_result,
         ocsp_status,
         gpus,
@@ -561,6 +998,7 @@ pub(crate) fn verify_and_parse_spdm_quote(
             driver_version: g.driver_version,
             driver_digest: g.driver_digest,
             rim_digest: g.rim_digest,
+            rim_digest_from_claim: true,
             ocsp_status: ocsp_lower.clone(),
             nvlink_clique_id: g.nvlink_clique_id,
             topology_mode: g.topology_mode.map(|s| s.to_ascii_uppercase()),
@@ -595,8 +1033,10 @@ pub(crate) fn verify_normalized_report(
     trust: &NvidiaGpuTrust,
     mut report: NormalizedGpuReport,
 ) -> Result<VerifiedComponent, Denial> {
-    // 1. Issuer check (for NRAS EAT/JWT).
-    if report.evidence_format == "nras-eat-jwt" && !trust.allowed_issuers.contains(&report.issuer) {
+    // 1. Issuer check (for NRAS EAT/JWT and RFC 9711 detached EAT).
+    if matches!(report.evidence_format, "nras-eat-jwt" | "nras-detached-eat")
+        && !trust.allowed_issuers.contains(&report.issuer)
+    {
         return Err(Denial::RootUntrusted);
     }
 
@@ -609,21 +1049,13 @@ pub(crate) fn verify_normalized_report(
     }
 
     // 3. Temporal & collateral freshness checks.
-    if report.issued_at_ms >= report.expires_at_ms {
-        return Err(Denial::Malformed);
-    }
-    if report.issued_at_ms < trust.min_collateral_issued_ms
-        || report.issued_at_ms > now_ms.saturating_add(trust.max_clock_skew_ms)
-        || now_ms.saturating_sub(report.issued_at_ms) > trust.max_collateral_age_ms
-        || now_ms >= report.expires_at_ms
-    {
-        return Err(Denial::EndorsementsStale);
-    }
-    if let Some(nbf_ms) = report.not_before_ms
-        && now_ms.saturating_add(trust.max_clock_skew_ms) < nbf_ms
-    {
-        return Err(Denial::EndorsementsStale);
-    }
+    check_temporal_window(
+        report.issued_at_ms,
+        report.not_before_ms,
+        report.expires_at_ms,
+        now_ms,
+        trust,
+    )?;
 
     // 4. Overall attestation result status.
     if !trust
@@ -749,7 +1181,15 @@ pub(crate) fn verify_normalized_report(
         if !hex::is_valid_digest_hex(&gpu.rim_digest) {
             return Err(Denial::Malformed);
         }
-        if !trust.allowed_rim_digests.contains(&gpu.rim_digest) {
+        if !trust.allowed_rim_digests.is_empty() {
+            if (gpu.rim_digest_from_claim || !trust.allow_nras_verified_rim_without_digest)
+                && !trust.allowed_rim_digests.contains(&gpu.rim_digest)
+            {
+                return Err(Denial::MeasurementMismatch);
+            }
+        } else if !(trust.allow_nras_verified_rim_without_digest
+            && report.evidence_format == "nras-detached-eat")
+        {
             return Err(Denial::MeasurementMismatch);
         }
 

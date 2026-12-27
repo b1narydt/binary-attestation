@@ -215,7 +215,124 @@ pub fn base_h100_policy(
             .collect(),
         require_cert_chain_ocsp_valid: true,
         max_clock_skew_ms: Some(5_000),
+        allow_nras_verified_rim_without_digest: false,
     }
+}
+
+/// Builds a realistic live NVIDIA NRAS v3/v4 detached per-GPU claim set
+/// (with `hwmodel: "GH100 A01 GSP BROM"`, `x-nvidia-gpu-attestation-report-cert-chain`,
+/// and all split driver/VBIOS RIM verification claims, omitting `x-nvidia-gpu-cc-mode`
+/// and raw `x-nvidia-gpu-rim-digest` just like live NRAS v3/v4).
+pub fn live_nras_v4_h100_submod(nonce_hex: &str, uuid: &str, clique_id: Option<&str>) -> Value {
+    let mut obj = json!({
+        "iss": TEST_ISSUER,
+        "iat": IAT_SECS,
+        "nbf": IAT_SECS,
+        "exp": EXP_SECS,
+        "eat_nonce": nonce_hex,
+        "hwmodel": "GH100 A01 GSP BROM",
+        "ueid": uuid,
+        "oemid": "5703",
+        "secboot": true,
+        "dbgstat": "disabled",
+        "measres": "success",
+        "x-nvidia-gpu-arch-check": true,
+        "x-nvidia-gpu-board-part": H100_BOARD_PART,
+        "x-nvidia-gpu-attestation-report-parsed": true,
+        "x-nvidia-gpu-attestation-report-nonce-match": true,
+        "x-nvidia-gpu-attestation-report-signature-verified": true,
+        "x-nvidia-gpu-attestation-report-cert-chain-fwid-match": true,
+        "x-nvidia-gpu-driver-version": H100_DRIVER_VERSION,
+        "x-nvidia-gpu-driver-rim-fetched": true,
+        "x-nvidia-gpu-driver-rim-schema-validated": true,
+        "x-nvidia-gpu-driver-rim-signature-verified": true,
+        "x-nvidia-gpu-driver-rim-version-match": true,
+        "x-nvidia-gpu-driver-rim-measurements-available": true,
+        "x-nvidia-gpu-vbios-version": H100_VBIOS_VERSION,
+        "x-nvidia-gpu-vbios-rim-fetched": true,
+        "x-nvidia-gpu-vbios-rim-schema-validated": true,
+        "x-nvidia-gpu-vbios-rim-signature-verified": true,
+        "x-nvidia-gpu-vbios-rim-version-match": true,
+        "x-nvidia-gpu-vbios-rim-measurements-available": true,
+        "x-nvidia-gpu-vbios-index-no-conflict": true,
+        "x-nvidia-mismatch-opaque-data-records": [],
+        "x-nvidia-gpu-attestation-report-cert-chain": {
+            "x-nvidia-cert-status": "valid",
+            "x-nvidia-cert-ocsp-status": "good",
+            "x-nvidia-cert-ocsp-response-valid": true,
+            "x-nvidia-cert-ocsp-nonce-matches": true,
+            "x-nvidia-cert-revocation-reason": null
+        },
+        "x-nvidia-gpu-driver-rim-cert-chain": {
+            "x-nvidia-cert-status": "valid",
+            "x-nvidia-cert-ocsp-status": "good",
+            "x-nvidia-cert-ocsp-response-valid": true,
+            "x-nvidia-cert-ocsp-nonce-matches": true,
+            "x-nvidia-cert-revocation-reason": null
+        },
+        "x-nvidia-gpu-vbios-rim-cert-chain": {
+            "x-nvidia-cert-status": "valid",
+            "x-nvidia-cert-ocsp-status": "good",
+            "x-nvidia-cert-ocsp-response-valid": true,
+            "x-nvidia-cert-ocsp-nonce-matches": true,
+            "x-nvidia-cert-revocation-reason": null
+        }
+    });
+    if let Some(clique) = clique_id {
+        obj["x-nvidia-gpu-nvlink-clique-id"] = json!(clique);
+        obj["x-nvidia-gpu-topology-mode"] = json!("NVLINK");
+        obj["x-nvidia-gpu-nvswitch-count"] = json!(4);
+    }
+    obj
+}
+
+/// Builds a policy matching live NVIDIA NRAS v3/v4 detached EAT tokens
+/// (`allow_nras_verified_rim_without_digest: true` with pinned driver & VBIOS
+/// versions and `GH100 A01 GSP BROM` model).
+pub fn live_nras_v4_h100_policy(key_es384: &p384::ecdsa::SigningKey) -> NvidiaGpuPolicyArtifactV1 {
+    let mut policy = base_h100_policy(key_es384, None);
+    policy.allowed_gpu_models = vec!["GH100 A01 GSP BROM".to_owned()];
+    policy.allowed_vbios_digests.clear();
+    policy.allowed_driver_digests.clear();
+    policy.allowed_rim_digests.clear();
+    policy.allow_nras_verified_rim_without_digest = true;
+    policy
+}
+
+/// Signs an RFC 9711 NVIDIA NRAS detached EAT JSON bundle:
+/// `[["JWT", overall_jwt], {"GPU-0": gpu0_jwt, ...}]` with SHA-256 digests
+/// over each detached compact JWT string.
+pub fn sign_nras_detached_eat_es384(
+    nonce_hex: &str,
+    submod_payloads: Vec<(&str, Value)>,
+    key: &p384::ecdsa::SigningKey,
+    kid: &str,
+) -> Vec<u8> {
+    let header = jws_header("ES384", kid);
+    let mut submod_digests = serde_json::Map::new();
+    let mut detached_map = serde_json::Map::new();
+    for (device_id, payload) in submod_payloads {
+        let jwt_bytes = sign_jws_es384(&header, &payload, key);
+        let jwt_str = String::from_utf8(jwt_bytes).expect("utf8 jwt");
+        let digest_hex = hex_encode(&Sha256::digest(jwt_str.as_bytes()));
+        submod_digests.insert(
+            device_id.to_owned(),
+            json!(["DIGEST", ["SHA-256", digest_hex]]),
+        );
+        detached_map.insert(device_id.to_owned(), json!(jwt_str));
+    }
+    let overall_payload = json!({
+        "iss": TEST_ISSUER,
+        "iat": IAT_SECS,
+        "nbf": IAT_SECS,
+        "exp": EXP_SECS,
+        "eat_nonce": nonce_hex,
+        "x-nvidia-overall-att-result": true,
+        "submods": Value::Object(submod_digests),
+    });
+    let overall_jwt =
+        String::from_utf8(sign_jws_es384(&header, &overall_payload, key)).expect("overall jwt");
+    serde_json::to_vec(&json!([["JWT", overall_jwt], Value::Object(detached_map)])).expect("json")
 }
 
 pub fn multi_gpu_topology_req() -> NvidiaTopologyRequirementV1 {
@@ -278,6 +395,17 @@ pub fn nras_component(component_id: &str, token: &[u8]) -> EvidenceComponent {
         provider: NVIDIA_CC_V0_PROVIDER.to_owned(),
         media_type: NVIDIA_CC_V0_NRAS_EAT_MEDIA_TYPE.to_owned(),
         evidence: B64Url::from_bytes(token),
+        endorsements: None,
+        untrusted_metadata: None,
+    }
+}
+
+pub fn nras_detached_component(component_id: &str, detached_json: &[u8]) -> EvidenceComponent {
+    EvidenceComponent {
+        component_id: component_id.to_owned(),
+        provider: NVIDIA_CC_V0_PROVIDER.to_owned(),
+        media_type: binary_attestation_nvidia::NVIDIA_CC_V0_NRAS_DETACHED_EAT_MEDIA_TYPE.to_owned(),
+        evidence: B64Url::from_bytes(detached_json),
         endorsements: None,
         untrusted_metadata: None,
     }

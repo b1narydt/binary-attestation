@@ -152,6 +152,15 @@ pub struct NvidiaGpuPolicyArtifactV1 {
     /// Optional bounded clock skew tolerance in ms (capped at `DEFAULT_MAX_CLOCK_SKEW_MS`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_clock_skew_ms: Option<u64>,
+    /// When true, permits live NRAS RFC 9711 detached EAT submod tokens that
+    /// report full split driver/VBIOS RIM verification claims (`measres == "success"`
+    /// and all `x-nvidia-gpu-{driver,vbios}-rim-*` and report verification booleans
+    /// `true`) without emitting a raw `x-nvidia-gpu-rim-digest` claim. Requires
+    /// pinned NRAS JWKs + `allowed_issuers`, and requires non-empty
+    /// `allowed_driver_versions` + `allowed_vbios_versions` whenever
+    /// `allowed_rim_digests` is empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_nras_verified_rim_without_digest: bool,
 }
 
 fn default_true() -> bool {
@@ -217,7 +226,10 @@ impl NvidiaGpuPolicyArtifactV1 {
         let allowed_vbios_digests = unique_digest_hex(&self.allowed_vbios_digests, true)?;
         let allowed_driver_versions = unique_text(&self.allowed_driver_versions, true)?;
         let allowed_driver_digests = unique_digest_hex(&self.allowed_driver_digests, true)?;
-        let allowed_rim_digests = unique_digest_hex(&self.allowed_rim_digests, false)?;
+        let allowed_rim_digests = unique_digest_hex(
+            &self.allowed_rim_digests,
+            self.allow_nras_verified_rim_without_digest,
+        )?;
         let allowed_evidence_statuses = unique_uppercase(&self.allowed_evidence_statuses, false)?;
         let allowed_issuers = unique_text(&self.allowed_issuers, true)?;
 
@@ -230,6 +242,16 @@ impl NvidiaGpuPolicyArtifactV1 {
         }
         if !pinned_jwks.is_empty() && allowed_issuers.is_empty() {
             return Err(Denial::VerifierUnavailable);
+        }
+        if self.allow_nras_verified_rim_without_digest {
+            if pinned_jwks.is_empty() || allowed_issuers.is_empty() {
+                return Err(Denial::VerifierUnavailable);
+            }
+            if allowed_rim_digests.is_empty()
+                && (allowed_driver_versions.is_empty() || allowed_vbios_versions.is_empty())
+            {
+                return Err(Denial::VerifierUnavailable);
+            }
         }
 
         let mut pinned_rim_root_certs_der =
@@ -281,6 +303,7 @@ impl NvidiaGpuPolicyArtifactV1 {
             pinned_rim_root_certs_der,
             require_cert_chain_ocsp_valid: self.require_cert_chain_ocsp_valid,
             max_clock_skew_ms,
+            allow_nras_verified_rim_without_digest: self.allow_nras_verified_rim_without_digest,
         })
     }
 }
@@ -320,6 +343,7 @@ pub struct NvidiaGpuTrust {
     pub(crate) pinned_rim_root_certs_der: Vec<Vec<u8>>,
     pub(crate) require_cert_chain_ocsp_valid: bool,
     pub(crate) max_clock_skew_ms: u64,
+    pub(crate) allow_nras_verified_rim_without_digest: bool,
 }
 
 impl NvidiaGpuTrust {

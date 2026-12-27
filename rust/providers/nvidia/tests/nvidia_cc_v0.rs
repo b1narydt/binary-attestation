@@ -693,3 +693,235 @@ fn checked_in_offline_fixtures_verify_cleanly() {
     bundle.validate().expect("bundle validates");
     assert_eq!(bundle.components.len(), 2);
 }
+
+#[test]
+fn rfc9711_nras_v4_detached_eat_single_and_multi_gpu_happy_path() {
+    let key = p384_signing_key(0x71);
+    let mut policy = live_nras_v4_h100_policy(&key);
+    policy.expected_gpu_count = Some(2);
+    policy.min_gpu_count = 2;
+    policy.max_gpu_count = Some(2);
+    policy.require_nvlink_topology = Some(multi_gpu_topology_req());
+
+    let snapshot = sample_snapshot(&policy);
+    let challenge = sample_challenge(&snapshot);
+    let binding = challenge.binding_digest().expect("binding");
+    let nonce_hex = expected_nonce_hex(&binding, NonceBindingMode::Bcap1ProviderSha256);
+
+    let detached = sign_nras_detached_eat_es384(
+        &nonce_hex,
+        vec![
+            (
+                "GPU-0",
+                live_nras_v4_h100_submod(&nonce_hex, "GPU-live-gh100-0", Some("clique-h100")),
+            ),
+            (
+                "GPU-1",
+                live_nras_v4_h100_submod(&nonce_hex, "GPU-live-gh100-1", Some("clique-h100")),
+            ),
+        ],
+        &key,
+        TEST_KID_ES384,
+    );
+    let component = nras_detached_component("nvidia-gpu-0", &detached);
+
+    let claims = verify_end_to_end(&policy, component, NOW_MS)
+        .expect("RFC 9711 multi-GPU detached EAT verifies end to end");
+    assert_eq!(claims.components.len(), 1);
+    let gpu = &claims.components[0];
+    assert_eq!(
+        gpu.platform.get("evidence_format"),
+        Some(&json!("nras-detached-eat"))
+    );
+    assert_eq!(gpu.measurements.get("gpu_count"), Some(&json!(2)));
+    assert_eq!(gpu.measurements.get("primary_arch"), Some(&json!("HOPPER")));
+    assert_eq!(
+        gpu.measurements.get("primary_model"),
+        Some(&json!("GH100 A01 GSP BROM"))
+    );
+    assert_eq!(gpu.platform.get("cc_mode_enforced"), Some(&json!(true)));
+    assert_eq!(gpu.platform.get("debug_mode"), Some(&json!(false)));
+}
+
+#[test]
+fn rfc9711_nras_detached_eat_adversarial_rejections() {
+    let key = p384_signing_key(0x72);
+    let policy = live_nras_v4_h100_policy(&key);
+    let verifier = single_gpu_verifier(&policy);
+    let binding = sample_challenge(&sample_snapshot(&policy))
+        .binding_digest()
+        .expect("binding");
+    let nonce_hex = expected_nonce_hex(&binding, NonceBindingMode::Bcap1ProviderSha256);
+
+    // 1. Tampered detached submod digest fails closed with BindingMismatch.
+    let valid_bytes = sign_nras_detached_eat_es384(
+        &nonce_hex,
+        vec![(
+            "GPU-0",
+            live_nras_v4_h100_submod(&nonce_hex, "GPU-det-0", None),
+        )],
+        &key,
+        TEST_KID_ES384,
+    );
+    let mut parsed: serde_json::Value = serde_json::from_slice(&valid_bytes).unwrap();
+    let other_submod_jwt = String::from_utf8(sign_jws_es384(
+        &jws_header("ES384", TEST_KID_ES384),
+        &live_nras_v4_h100_submod(&nonce_hex, "GPU-det-swapped", None),
+        &key,
+    ))
+    .unwrap();
+    parsed[1]["GPU-0"] = json!(other_submod_jwt);
+    let swapped = serde_json::to_vec(&parsed).unwrap();
+    assert_eq!(
+        verifier
+            .verify(&nras_detached_component("gpu", &swapped), binding, NOW_MS)
+            .err(),
+        Some(Denial::BindingMismatch)
+    );
+
+    // 2. Extra detached GPU token not covered by overall `submods` fails with BindingMismatch.
+    let mut extra: serde_json::Value = serde_json::from_slice(&valid_bytes).unwrap();
+    extra[1]["GPU-1"] = json!(other_submod_jwt);
+    let extra_bytes = serde_json::to_vec(&extra).unwrap();
+    assert_eq!(
+        verifier
+            .verify(
+                &nras_detached_component("gpu", &extra_bytes),
+                binding,
+                NOW_MS
+            )
+            .err(),
+        Some(Denial::BindingMismatch)
+    );
+
+    // 3. Missing detached GPU token referenced by overall `submods` fails with ComponentMissing.
+    let two_gpu = sign_nras_detached_eat_es384(
+        &nonce_hex,
+        vec![
+            (
+                "GPU-0",
+                live_nras_v4_h100_submod(&nonce_hex, "GPU-det-a", None),
+            ),
+            (
+                "GPU-1",
+                live_nras_v4_h100_submod(&nonce_hex, "GPU-det-b", None),
+            ),
+        ],
+        &key,
+        TEST_KID_ES384,
+    );
+    let mut dropped: serde_json::Value = serde_json::from_slice(&two_gpu).unwrap();
+    dropped[1].as_object_mut().unwrap().remove("GPU-1");
+    let dropped_bytes = serde_json::to_vec(&dropped).unwrap();
+    assert_eq!(
+        verifier
+            .verify(
+                &nras_detached_component("gpu", &dropped_bytes),
+                binding,
+                NOW_MS
+            )
+            .err(),
+        Some(Denial::ComponentMissing)
+    );
+
+    // 4. Mismatched submod nonce vs overall nonce fails closed with BindingMismatch.
+    let wrong_nonce = hex_encode(&[0xee; 32]);
+    let mismatched_nonce = sign_nras_detached_eat_es384(
+        &nonce_hex,
+        vec![(
+            "GPU-0",
+            live_nras_v4_h100_submod(&wrong_nonce, "GPU-det-nonce", None),
+        )],
+        &key,
+        TEST_KID_ES384,
+    );
+    assert_eq!(
+        verifier
+            .verify(
+                &nras_detached_component("gpu", &mismatched_nonce),
+                binding,
+                NOW_MS
+            )
+            .err(),
+        Some(Denial::BindingMismatch)
+    );
+
+    // 5. Split driver RIM check failure (`measurements-available: false`) fails with MeasurementMismatch.
+    let mut bad_rim = live_nras_v4_h100_submod(&nonce_hex, "GPU-det-rim", None);
+    bad_rim["x-nvidia-gpu-driver-rim-measurements-available"] = json!(false);
+    let bad_rim_bytes =
+        sign_nras_detached_eat_es384(&nonce_hex, vec![("GPU-0", bad_rim)], &key, TEST_KID_ES384);
+    assert_eq!(
+        verifier
+            .verify(
+                &nras_detached_component("gpu", &bad_rim_bytes),
+                binding,
+                NOW_MS
+            )
+            .err(),
+        Some(Denial::MeasurementMismatch)
+    );
+
+    // 6. Non-empty `x-nvidia-mismatch-opaque-data-records` fails with MeasurementMismatch.
+    let mut mismatch_rec = live_nras_v4_h100_submod(&nonce_hex, "GPU-det-opaque", None);
+    mismatch_rec["x-nvidia-mismatch-opaque-data-records"] = json!(["FWID_MISMATCH"]);
+    let mismatch_bytes = sign_nras_detached_eat_es384(
+        &nonce_hex,
+        vec![("GPU-0", mismatch_rec)],
+        &key,
+        TEST_KID_ES384,
+    );
+    assert_eq!(
+        verifier
+            .verify(
+                &nras_detached_component("gpu", &mismatch_bytes),
+                binding,
+                NOW_MS
+            )
+            .err(),
+        Some(Denial::MeasurementMismatch)
+    );
+
+    // 7. OCSP revocation reason set fails closed with Revoked.
+    let mut revoked = live_nras_v4_h100_submod(&nonce_hex, "GPU-det-revoked", None);
+    revoked["x-nvidia-gpu-attestation-report-cert-chain"]["x-nvidia-cert-revocation-reason"] =
+        json!("KEY_COMPROMISE");
+    let revoked_bytes =
+        sign_nras_detached_eat_es384(&nonce_hex, vec![("GPU-0", revoked)], &key, TEST_KID_ES384);
+    assert_eq!(
+        verifier
+            .verify(
+                &nras_detached_component("gpu", &revoked_bytes),
+                binding,
+                NOW_MS
+            )
+            .err(),
+        Some(Denial::Revoked)
+    );
+
+    // 8. Without explicit `allow_nras_verified_rim_without_digest: true`, detached
+    // EAT omitting `x-nvidia-gpu-rim-digest` is rejected (no silent bypass).
+    let mut strict_policy = base_h100_policy(&key, None);
+    strict_policy.allowed_gpu_models = vec!["GH100 A01 GSP BROM".to_owned()];
+    strict_policy.allowed_vbios_digests.clear();
+    strict_policy.allowed_driver_digests.clear();
+    assert_eq!(
+        single_gpu_verifier(&strict_policy)
+            .verify(
+                &nras_detached_component("gpu", &valid_bytes),
+                binding,
+                NOW_MS
+            )
+            .err(),
+        Some(Denial::Malformed)
+    );
+
+    // 9. `allow_nras_verified_rim_without_digest: true` with empty driver/VBIOS
+    // version allowlists and empty RIM digests fails closed at policy compile time.
+    let mut unpinned = live_nras_v4_h100_policy(&key);
+    unpinned.allowed_driver_versions.clear();
+    assert_eq!(
+        unpinned.compile_trust().err(),
+        Some(Denial::VerifierUnavailable)
+    );
+}

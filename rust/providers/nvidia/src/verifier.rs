@@ -7,13 +7,19 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     crypto::verify_jws_compact,
-    evidence::{parse_nras_eat_payload, verify_and_parse_spdm_quote, verify_normalized_report},
+    evidence::{
+        parse_nras_eat_payload, verify_and_parse_nras_detached_eat, verify_and_parse_spdm_quote,
+        verify_normalized_report,
+    },
     policy::NvidiaGpuTrust,
 };
 
 pub const NVIDIA_CC_V0_PROVIDER: &str = "nvidia-cc-v0";
 /// Compact JWS/JWT NRAS Entity Attestation Token (`ES384` or `ES256`).
 pub const NVIDIA_CC_V0_NRAS_EAT_MEDIA_TYPE: &str = "application/vnd.nvidia.nras.eat+jwt;version=1";
+/// RFC 9711 NVIDIA NRAS v3/v4 detached EAT JSON bundle (`[["JWT", overall], {"GPU-0": gpu0, ...}]`).
+pub const NVIDIA_CC_V0_NRAS_DETACHED_EAT_MEDIA_TYPE: &str =
+    "application/vnd.nvidia.nras.detached-eat+json;version=1";
 /// Signed local SPDM/GPU-quote JSON envelope anchored to pinned RIM roots or JWKs.
 pub const NVIDIA_CC_V0_SPDM_QUOTE_MEDIA_TYPE: &str =
     "application/vnd.nvidia.spdm-cc-quote+json;version=1";
@@ -52,6 +58,9 @@ impl NvidiaCcV0Verifier {
             NVIDIA_CC_V0_NRAS_EAT_MEDIA_TYPE => {
                 let (_header, payload) = verify_jws_compact(&evidence, &self.trust.pinned_jwks)?;
                 parse_nras_eat_payload(&payload, self.trust.require_cert_chain_ocsp_valid)?
+            }
+            NVIDIA_CC_V0_NRAS_DETACHED_EAT_MEDIA_TYPE => {
+                verify_and_parse_nras_detached_eat(&evidence, &self.trust, now_ms)?
             }
             NVIDIA_CC_V0_SPDM_QUOTE_MEDIA_TYPE => {
                 verify_and_parse_spdm_quote(&evidence, &self.trust, now_ms)?

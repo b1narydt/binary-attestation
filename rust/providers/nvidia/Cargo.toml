@@ -1,0 +1,36 @@
+[package]
+name = "binary-attestation-nvidia"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "BCAP1 NVIDIA Confidential Computing GPU TEE evidence provider (`nvidia-cc-v0`), policy artifact, and dual-TEE TDX+GPU composition"
+
+[features]
+default = []
+# Enables `DualTeeSnapshotPlugins` and `verify_dual_tee_bundle` directly over
+# `binary-attestation-dstack`'s `DstackSnapshotPlugins` without requiring
+# callers to wire the CPU TDX verifier separately.
+dstack = ["dep:binary-attestation-dstack"]
+
+[dependencies]
+base64.workspace = true
+binary-attestation-core.workspace = true
+binary-attestation-dstack = { workspace = true, optional = true }
+der = { workspace = true, features = ["alloc", "derive"] }
+ecdsa = { workspace = true, features = ["verifying", "der"] }
+p256 = { workspace = true, features = ["ecdsa", "std"] }
+p384 = { workspace = true, features = ["ecdsa", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+spki = { workspace = true, features = ["alloc"] }
+x509-cert = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+binary-attestation-dstack.workspace = true
+ecdsa = { workspace = true, features = ["signing", "verifying", "der"] }
+p256 = { workspace = true, features = ["ecdsa", "std"] }
+p384 = { workspace = true, features = ["ecdsa", "std"] }
+signature = { workspace = true, features = ["std"] }

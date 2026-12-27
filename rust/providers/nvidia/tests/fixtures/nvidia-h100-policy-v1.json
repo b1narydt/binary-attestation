@@ -1,0 +1,58 @@
+{
+  "profile": "nvidia-cc-v0",
+  "allowedArchitectures": [
+    "HOPPER",
+    "BLACKWELL"
+  ],
+  "allowedGpuModels": [
+    "H100",
+    "H200",
+    "B200"
+  ],
+  "allowedBoardParts": [
+    "965-2G520-0200-000"
+  ],
+  "requireCcMode": true,
+  "allowDebugMode": false,
+  "requireSecboot": true,
+  "requireRimMatched": true,
+  "allowedVbiosVersions": [
+    "96.00.89.00.01"
+  ],
+  "allowedVbiosDigests": [
+    "111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111"
+  ],
+  "allowedDriverVersions": [
+    "550.90.07"
+  ],
+  "allowedDriverDigests": [
+    "222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222"
+  ],
+  "allowedRimDigests": [
+    "333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+  ],
+  "allowedEvidenceStatuses": [
+    "PASS"
+  ],
+  "minCollateralIssuedMs": "1791900000000",
+  "maxCollateralAgeMs": "300000",
+  "nonceBinding": "bcap1-provider-sha256",
+  "minGpuCount": 1,
+  "maxGpuCount": 8,
+  "allowedIssuers": [
+    "https://nras.attestation.nvidia.example"
+  ],
+  "pinnedJwks": [
+    {
+      "kid": "nras-test-es384-1",
+      "kty": "EC",
+      "crv": "P-384",
+      "alg": "ES384",
+      "x": "OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt",
+      "y": "0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4O"
+    }
+  ],
+  "pinnedRimRootCertsDer": [],
+  "requireCertChainOcspValid": true,
+  "maxClockSkewMs": 5000
+}

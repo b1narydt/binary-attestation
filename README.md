@@ -19,7 +19,11 @@ This repository owns:
 - `rust/providers/dstack/` — `binary-attestation-dstack`, the dstack 0.5.x
   `dstack-attest-v0` TDX/DCAP provider, the frozen-v0 `GetKey` subject-key
   relation and a BRC-100 identity policy (optional in-TEE `producer`);
-- later provider/runtime packages for dstack 0.6+, DCAP, and NVIDIA evidence.
+- `rust/providers/nvidia/` — `binary-attestation-nvidia`, the
+  `nvidia-cc-v0` NVIDIA Hopper/Blackwell Confidential Computing GPU TEE
+  provider (NRAS EAT/JWT and local SPDM/X.509 quote verification), policy
+  artifact, and dual-TEE TDX+GPU composition;
+- later provider/runtime packages for dstack 0.6+ and standalone DCAP evidence.
 
 `binary-attestation-dstack`'s policy artifact (`DstackPolicyArtifactV1`,
 media type `application/vnd.binary.dstack-policy+json;version=1`) pins boot

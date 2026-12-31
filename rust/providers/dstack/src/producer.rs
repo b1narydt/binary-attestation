@@ -225,6 +225,11 @@ impl DstackAttestV0Producer {
                 .ok_or_else(|| ProduceError::Agent("/GetKey key is not hex".into()))?,
         );
         key_hex.clear();
+        if key_bytes.len() != 32 {
+            return Err(ProduceError::Agent(
+                "/GetKey key must be 32 bytes (64 hex chars)".into(),
+            ));
+        }
         let signing_key = SigningKey::from_slice(&key_bytes)
             .map_err(|_| ProduceError::Agent("/GetKey key is not a secp256k1 scalar".into()))?;
         drop(key_bytes);

@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use binary_attestation_core::{
-    BindingRelationVerifier, Challenge, Denial, EvidenceBindingEdge, PolicyDecision,
-    PolicyEvaluator, SignedSecuritySnapshot, VerifiedComponent, constant_time_eq,
+    BindingRelationVerifier, Challenge, Denial, EvidenceBindingEdge, EvidenceBundle,
+    PolicyDecision, PolicyEvaluator, SignedSecuritySnapshot, VerifiedComponent, constant_time_eq,
 };
 
 use crate::NVIDIA_CC_V0_PROVIDER;
@@ -22,6 +22,58 @@ pub const DSTACK_SUBJECT_KEY_V0_PROVIDER_ID: &str = "dstack-subject-key-v0";
 /// BCAP1 binding relation tying a `dstack-attest-v0` CPU TDX quote to an
 /// `nvidia-cc-v0` GPU CC component over the same challenge transcript digest.
 pub const DSTACK_TDX_NVIDIA_CC_RELATION: &str = "dstack-tdx-nvidia-cc-v1";
+
+/// Validates that a dual-TEE [`EvidenceBundle`] contains exactly one
+/// `dstack-attest-v0` CPU component, one `nvidia-cc-v0` GPU component, and
+/// exactly one evidence-free [`DSTACK_TDX_NVIDIA_CC_RELATION`] binding edge
+/// explicitly linking `cpu_component_id -> gpu_component_id`.
+///
+/// Because both components bind independently to the BCAP1 transcript digest,
+/// omitting the binding edge would otherwise bypass [`DstackTdxNvidiaCcRelation`]
+/// in `CoreVerifier::validate_composition`. Callers composing dual-TEE bundles
+/// should enforce this before verification.
+pub fn validate_dual_tee_binding_edges(bundle: &EvidenceBundle) -> Result<(), Denial> {
+    let cpus = bundle
+        .components
+        .iter()
+        .filter(|component| component.provider == DSTACK_ATTEST_V0_PROVIDER_ID)
+        .collect::<Vec<_>>();
+    let gpus = bundle
+        .components
+        .iter()
+        .filter(|component| component.provider == NVIDIA_CC_V0_PROVIDER)
+        .collect::<Vec<_>>();
+    if cpus.is_empty() || gpus.is_empty() {
+        return Err(Denial::ComponentMissing);
+    }
+    if cpus.len() != 1 || gpus.len() != 1 {
+        return Err(Denial::PolicyMismatch);
+    }
+    let cpu_id = cpus[0].component_id.as_str();
+    let gpu_id = gpus[0].component_id.as_str();
+    if cpu_id == gpu_id {
+        return Err(Denial::Malformed);
+    }
+
+    let dual_edges = bundle
+        .binding_edges
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|edge| edge.relation == DSTACK_TDX_NVIDIA_CC_RELATION)
+        .collect::<Vec<_>>();
+    if dual_edges.len() != 1 {
+        return Err(Denial::GpuRemoteUnbound);
+    }
+    let edge = dual_edges[0];
+    if edge.parent_component_id != cpu_id || edge.child_component_id != gpu_id {
+        return Err(Denial::GpuRemoteUnbound);
+    }
+    if edge.evidence.is_some() {
+        return Err(Denial::Malformed);
+    }
+    Ok(())
+}
 
 /// Verifies that an edge from `dstack-attest-v0` (parent) to `nvidia-cc-v0`
 /// (child) binds BOTH components independently to `expected_binding` with
@@ -176,6 +228,27 @@ impl PolicyEvaluator for DualTeePolicyEvaluator {
         {
             return Err(Denial::BindingMismatch);
         }
+        if cpu
+            .platform
+            .get("td_debug")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+            || gpu
+                .platform
+                .get("debug_mode")
+                .and_then(serde_json::Value::as_bool)
+                != Some(false)
+        {
+            return Err(Denial::DebugMode);
+        }
+        if gpu
+            .platform
+            .get("cc_mode_enforced")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        {
+            return Err(Denial::TcbDisallowed);
+        }
 
         let cpu_slice = if self.require_subject_key {
             vec![cpu.clone(), keys[0].clone()]
@@ -218,7 +291,9 @@ mod dstack_compose {
     };
     use binary_attestation_dstack::DstackSnapshotPlugins;
 
-    use super::{DstackTdxNvidiaCcRelation, DualTeePolicyEvaluator};
+    use super::{
+        DstackTdxNvidiaCcRelation, DualTeePolicyEvaluator, validate_dual_tee_binding_edges,
+    };
     use crate::NvidiaSnapshotPlugins;
 
     /// Complete snapshot-bound dual-TEE plugin bundle built from a single
@@ -288,6 +363,9 @@ mod dstack_compose {
                 Ok(self.0)
             }
         }
+
+        bundle.validate()?;
+        validate_dual_tee_binding_edges(bundle)?;
 
         let plugins = DualTeeSnapshotPlugins::from_snapshot(snapshot)?;
         let wiring = plugins.policy_evaluator(require_subject_key)?;

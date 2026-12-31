@@ -17,7 +17,10 @@ use sha2::{Digest, Sha256, Sha384};
 
 use crate::{
     NVIDIA_CC_V0_PROVIDER,
-    crypto::{JwsAlgorithm, verify_jws_compact, verify_x509_chain_and_signature},
+    crypto::{
+        JwsAlgorithm, MAX_CERT_CHAIN_LEN, reject_duplicate_json_keys, verify_jws_compact,
+        verify_x509_chain_and_signature,
+    },
     hex,
     policy::NvidiaGpuTrust,
 };
@@ -171,6 +174,50 @@ struct NrasGpuSubmod {
 }
 
 impl NrasGpuSubmod {
+    /// Returns `true` iff no GPU-level claims were populated (used to reject
+    /// ambiguous payloads that mix `submods` with top-level GPU claims).
+    fn is_empty(&self) -> bool {
+        self.arch_check.is_none()
+            && self.architecture.is_none()
+            && self.model.is_none()
+            && self.board_part.is_none()
+            && self.uuid.is_none()
+            && self.cc_mode.is_none()
+            && self.dbgstat.is_none()
+            && self.secboot.is_none()
+            && self.measres.is_none()
+            && self.rim_signature_verified.is_none()
+            && self.rim_fetched.is_none()
+            && self.attestation_report_parsed.is_none()
+            && self.attestation_report_nonce_match.is_none()
+            && self.attestation_report_signature_verified.is_none()
+            && self.attestation_report_cert_chain_fwid_match.is_none()
+            && self.driver_rim_fetched.is_none()
+            && self.driver_rim_schema_validated.is_none()
+            && self.driver_rim_signature_verified.is_none()
+            && self.driver_rim_version_match.is_none()
+            && self.driver_rim_measurements_available.is_none()
+            && self.vbios_rim_fetched.is_none()
+            && self.vbios_rim_schema_validated.is_none()
+            && self.vbios_rim_signature_verified.is_none()
+            && self.vbios_rim_version_match.is_none()
+            && self.vbios_rim_measurements_available.is_none()
+            && self.vbios_index_no_conflict.is_none()
+            && self.mismatch_opaque_data_records.is_none()
+            && self.vbios_version.is_none()
+            && self.vbios_digest.is_none()
+            && self.driver_version.is_none()
+            && self.driver_digest.is_none()
+            && self.rim_digest.is_none()
+            && self.attestation_cert_chain.is_none()
+            && self.driver_rim_cert_chain.is_none()
+            && self.vbios_rim_cert_chain.is_none()
+            && self.nvlink_clique_id.is_none()
+            && self.topology_mode.is_none()
+            && self.nvswitch_count.is_none()
+            && self.advisories.is_empty()
+    }
+
     /// Checks all live NRAS v3/v4 report and split driver/VBIOS RIM boolean
     /// claims, failing closed whenever any present check is `false` or opaque
     /// measurement mismatches are reported.
@@ -221,7 +268,7 @@ impl NrasGpuSubmod {
     /// verification claims are affirmatively `true`.
     fn has_full_nras_split_rim_verification(&self) -> bool {
         self.arch_check == Some(true)
-            && self.attestation_report_parsed != Some(false)
+            && self.attestation_report_parsed == Some(true)
             && self.attestation_report_nonce_match == Some(true)
             && self.attestation_report_signature_verified == Some(true)
             && self.attestation_report_cert_chain_fwid_match == Some(true)
@@ -256,6 +303,24 @@ impl StringOrBool {
     }
 }
 
+fn deserialize_non_null_submods<'de, D>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, NrasGpuSubmod>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    BTreeMap::<String, NrasGpuSubmod>::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_forbidden_field<'de, D>(_deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Err(serde::de::Error::custom(
+        "nested submods are not permitted in detached submod JWTs",
+    ))
+}
+
 #[derive(Debug, Deserialize)]
 struct NrasEatPayload {
     iss: String,
@@ -266,7 +331,7 @@ struct NrasEatPayload {
     eat_nonce: String,
     #[serde(rename = "x-nvidia-overall-att-result")]
     overall_att_result: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_submods")]
     submods: Option<BTreeMap<String, NrasGpuSubmod>>,
     #[serde(flatten)]
     top_level_gpu: NrasGpuSubmod,
@@ -293,6 +358,10 @@ struct NrasDetachedSubmodPayload {
     nbf: Option<u64>,
     exp: u64,
     eat_nonce: String,
+    #[serde(rename = "x-nvidia-overall-att-result")]
+    overall_att_result: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_forbidden_field")]
+    submods: bool,
     #[serde(flatten)]
     gpu: NrasGpuSubmod,
 }
@@ -314,9 +383,14 @@ fn check_temporal_window(
     if issued_at_ms >= expires_at_ms {
         return Err(Denial::Malformed);
     }
+    if let Some(nbf_ms) = not_before_ms
+        && nbf_ms >= expires_at_ms
+    {
+        return Err(Denial::Malformed);
+    }
     if issued_at_ms < trust.min_collateral_issued_ms
         || issued_at_ms > now_ms.saturating_add(trust.max_clock_skew_ms)
-        || now_ms.saturating_sub(issued_at_ms) > trust.max_collateral_age_ms
+        || now_ms.saturating_sub(issued_at_ms) >= trust.max_collateral_age_ms
         || now_ms >= expires_at_ms
     {
         return Err(Denial::EndorsementsStale);
@@ -348,6 +422,17 @@ fn infer_architecture_from_hwmodel(hwmodel_upper: &str) -> Option<&'static str> 
     }
 }
 
+fn is_disabled_debug_status(status: &str) -> bool {
+    matches!(
+        status,
+        "disabled"
+            | "disabled-by-default"
+            | "disabled-since-boot"
+            | "disabled-permanent"
+            | "disabled-fully-permanent"
+    )
+}
+
 fn cert_chain_status(chain: &NrasCertChainClaim, require_ocsp: bool) -> Result<String, Denial> {
     if chain
         .revocation_reason
@@ -362,17 +447,21 @@ fn cert_chain_status(chain: &NrasCertChainClaim, require_ocsp: bool) -> Result<S
     if chain.ocsp_response_valid == Some(false) {
         return Err(Denial::RootUntrusted);
     }
-    if let Some(status) = &chain.status {
-        let lower = status.to_ascii_lowercase();
-        if lower == "revoked" {
-            return Err(Denial::Revoked);
+    match &chain.status {
+        Some(status) => {
+            let lower = status.to_ascii_lowercase();
+            if lower == "revoked" {
+                return Err(Denial::Revoked);
+            }
+            if lower == "expired" || lower == "stale" {
+                return Err(Denial::EndorsementsStale);
+            }
+            if lower != "valid" {
+                return Err(Denial::RootUntrusted);
+            }
         }
-        if lower == "expired" || lower == "stale" {
-            return Err(Denial::EndorsementsStale);
-        }
-        if lower != "valid" {
-            return Err(Denial::RootUntrusted);
-        }
+        None if require_ocsp => return Err(Denial::EndorsementsMissing),
+        None => {}
     }
     match chain.ocsp_status.as_deref() {
         Some(ocsp) => {
@@ -422,6 +511,12 @@ fn normalize_nras_submod(
             .to_owned(),
     };
     validate_text(&architecture)?;
+    if let Some(ref model_name) = model_upper
+        && let Some(inferred_arch) = infer_architecture_from_hwmodel(model_name)
+        && inferred_arch != architecture
+    {
+        return Err(Denial::MeasurementMismatch);
+    }
     let model = model_upper.unwrap_or_else(|| architecture.clone());
     validate_text(&model)?;
     if let Some(bp) = &submod.board_part {
@@ -443,22 +538,31 @@ fn normalize_nras_submod(
         ),
         None => return Err(Denial::Malformed),
     };
-    let rim_signature_verified = submod.rim_signature_verified.unwrap_or(true)
-        && submod.driver_rim_signature_verified.unwrap_or(true)
-        && submod.vbios_rim_signature_verified.unwrap_or(true);
+    if submod.rim_signature_verified == Some(false)
+        || submod.driver_rim_signature_verified == Some(false)
+        || submod.vbios_rim_signature_verified == Some(false)
+    {
+        return Err(Denial::SignatureInvalid);
+    }
+    let rim_signature_verified = submod.rim_signature_verified == Some(true)
+        || (submod.driver_rim_signature_verified == Some(true)
+            && submod.vbios_rim_signature_verified == Some(true));
 
     // Live NRAS v3/v4 detached EAT tokens only attest CC-enabled Hopper/Blackwell
     // GPUs and commonly omit `x-nvidia-gpu-cc-mode`. Only infer `"ON"` on
-    // detached EAT when every required hardware attestation check succeeded;
-    // keep strict rejection on single-JWT tokens where `cc_mode` is missing.
+    // detached EAT when every required hardware attestation report check
+    // affirmatively succeeded; keep strict rejection on single-JWT tokens.
     let cc_mode = match &submod.cc_mode {
         Some(mode) => mode.as_cc_mode(),
         None if detached_ctx.is_some()
             && secboot
             && rim_matched
-            && matches!(debug_status.as_str(), "disabled" | "disabled-by-default")
+            && is_disabled_debug_status(&debug_status)
             && submod.arch_check == Some(true)
-            && submod.attestation_report_signature_verified == Some(true) =>
+            && submod.attestation_report_parsed == Some(true)
+            && submod.attestation_report_nonce_match == Some(true)
+            && submod.attestation_report_signature_verified == Some(true)
+            && submod.attestation_report_cert_chain_fwid_match == Some(true) =>
         {
             "ON".to_owned()
         }
@@ -470,6 +574,10 @@ fn normalize_nras_submod(
         .clone()
         .or_else(|| submod.driver_digest.clone())
         .or_else(|| submod.vbios_digest.clone());
+    let require_split_rim_chains = require_ocsp
+        && detached_ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.allow_nras_verified_rim_without_digest && explicit_rim_digest.is_none());
     let (rim_digest, rim_digest_from_claim) = match explicit_rim_digest {
         Some(digest) => (digest, true),
         None => match detached_ctx {
@@ -496,9 +604,13 @@ fn normalize_nras_submod(
     }
     if let Some(chain) = &submod.driver_rim_cert_chain {
         let _ = cert_chain_status(chain, require_ocsp)?;
+    } else if require_split_rim_chains || (require_ocsp && submod.driver_rim_fetched == Some(true)) {
+        return Err(Denial::EndorsementsMissing);
     }
     if let Some(chain) = &submod.vbios_rim_cert_chain {
         let _ = cert_chain_status(chain, require_ocsp)?;
+    } else if require_split_rim_chains || (require_ocsp && submod.vbios_rim_fetched == Some(true)) {
+        return Err(Denial::EndorsementsMissing);
     }
 
     if let Some(v) = &submod.vbios_version {
@@ -546,6 +658,7 @@ pub(crate) fn parse_nras_eat_payload(
     payload_bytes: &[u8],
     require_ocsp: bool,
 ) -> Result<NormalizedGpuReport, Denial> {
+    reject_duplicate_json_keys(payload_bytes)?;
     let payload: NrasEatPayload =
         serde_json::from_slice(payload_bytes).map_err(|_| Denial::Malformed)?;
     validate_text(&payload.iss)?;
@@ -563,6 +676,9 @@ pub(crate) fn parse_nras_eat_payload(
     let mut gpus = Vec::new();
     match payload.submods {
         Some(submods) => {
+            if !payload.top_level_gpu.is_empty() {
+                return Err(Denial::Malformed);
+            }
             if submods.is_empty() {
                 return Err(Denial::ComponentMissing);
             }
@@ -588,12 +704,10 @@ pub(crate) fn parse_nras_eat_payload(
         }
     }
 
-    let ocsp_status = if gpus.iter().all(|g| g.ocsp_status == "good") {
-        "good".to_owned()
-    } else {
-        gpus.first()
-            .map_or_else(|| "unknown".to_owned(), |g| g.ocsp_status.clone())
-    };
+    let ocsp_status = gpus
+        .iter()
+        .find(|g| g.ocsp_status != "good")
+        .map_or_else(|| "good".to_owned(), |g| g.ocsp_status.clone());
 
     Ok(NormalizedGpuReport {
         evidence_format: "nras-eat-jwt",
@@ -672,6 +786,7 @@ pub(crate) fn verify_and_parse_nras_detached_eat(
     trust: &NvidiaGpuTrust,
     now_ms: u64,
 ) -> Result<NormalizedGpuReport, Denial> {
+    reject_duplicate_json_keys(evidence_bytes)?;
     let root: serde_json::Value =
         serde_json::from_slice(evidence_bytes).map_err(|_| Denial::Malformed)?;
     let root_arr = root.as_array().ok_or(Denial::Malformed)?;
@@ -701,6 +816,7 @@ pub(crate) fn verify_and_parse_nras_detached_eat(
 
     let (_overall_header, overall_payload_bytes) =
         verify_jws_compact(overall_jwt.as_bytes(), &trust.pinned_jwks)?;
+    reject_duplicate_json_keys(&overall_payload_bytes)?;
     let overall: NrasDetachedOverallPayload =
         serde_json::from_slice(&overall_payload_bytes).map_err(|_| Denial::Malformed)?;
     validate_text(&overall.iss)?;
@@ -745,8 +861,15 @@ pub(crate) fn verify_and_parse_nras_detached_eat(
 
         let (_sub_header, sub_payload_bytes) =
             verify_jws_compact(raw_submod_jwt.as_bytes(), &trust.pinned_jwks)?;
+        reject_duplicate_json_keys(&sub_payload_bytes)?;
         let sub: NrasDetachedSubmodPayload =
             serde_json::from_slice(&sub_payload_bytes).map_err(|_| Denial::Malformed)?;
+        if sub.submods {
+            return Err(Denial::Malformed);
+        }
+        if sub.overall_att_result == Some(false) {
+            return Err(Denial::TcbDisallowed);
+        }
         validate_text(&sub.iss)?;
         validate_text(&sub.eat_nonce)?;
         if sub.iss != overall.iss || !trust.allowed_issuers.contains(&sub.iss) {
@@ -786,12 +909,10 @@ pub(crate) fn verify_and_parse_nras_detached_eat(
         Some(false) => "FAIL".to_owned(),
         None => "UNKNOWN".to_owned(),
     };
-    let ocsp_status = if gpus.iter().all(|g| g.ocsp_status == "good") {
-        "good".to_owned()
-    } else {
-        gpus.first()
-            .map_or_else(|| "unknown".to_owned(), |g| g.ocsp_status.clone())
-    };
+    let ocsp_status = gpus
+        .iter()
+        .find(|g| g.ocsp_status != "good")
+        .map_or_else(|| "good".to_owned(), |g| g.ocsp_status.clone());
 
     Ok(NormalizedGpuReport {
         evidence_format: "nras-detached-eat",
@@ -880,6 +1001,7 @@ pub(crate) fn verify_and_parse_spdm_quote(
     trust: &NvidiaGpuTrust,
     now_ms: u64,
 ) -> Result<NormalizedGpuReport, Denial> {
+    reject_duplicate_json_keys(evidence_bytes)?;
     let envelope: LocalSpdmCcQuoteEnvelopeV1 =
         serde_json::from_slice(evidence_bytes).map_err(|_| Denial::Malformed)?;
     if envelope.report.format != SPDM_CC_QUOTE_FORMAT_V1 {
@@ -895,7 +1017,7 @@ pub(crate) fn verify_and_parse_spdm_quote(
         return Err(Denial::SignatureInvalid);
     }
 
-    let issuer = match &envelope.signer {
+    let (issuer, cert_chain_not_after_ms) = match &envelope.signer {
         LocalSpdmSignerV1::PinnedKey { key_id } => {
             validate_text(key_id)?;
             let pinned = trust.pinned_jwks.get(key_id).ok_or(Denial::RootUntrusted)?;
@@ -903,14 +1025,17 @@ pub(crate) fn verify_and_parse_spdm_quote(
                 return Err(Denial::SignatureInvalid);
             }
             pinned.key.verify_raw(&canonical_report, &sig_bytes)?;
-            format!("pinned-key:{key_id}")
+            (format!("pinned-key:{key_id}"), None)
         }
         LocalSpdmSignerV1::X509CertChain { certs_der } => {
+            if certs_der.len() > MAX_CERT_CHAIN_LEN {
+                return Err(Denial::ResourceLimit);
+            }
             let mut decoded = Vec::with_capacity(certs_der.len());
             for cert in certs_der {
                 decoded.push(cert.decode_with_limit(crate::crypto::MAX_CERT_DER_BYTES)?);
             }
-            verify_x509_chain_and_signature(
+            let min_not_after_ms = verify_x509_chain_and_signature(
                 &decoded,
                 &canonical_report,
                 &sig_bytes,
@@ -919,13 +1044,16 @@ pub(crate) fn verify_and_parse_spdm_quote(
                 now_ms,
                 trust.max_clock_skew_ms,
             )?;
-            "x509-rim-chain".to_owned()
+            ("x509-rim-chain".to_owned(), Some(min_not_after_ms))
         }
     };
 
     let ocsp_lower = envelope.report.ocsp_status.to_ascii_lowercase();
     if ocsp_lower == "revoked" {
         return Err(Denial::Revoked);
+    }
+    if ocsp_lower == "expired" || ocsp_lower == "stale" {
+        return Err(Denial::EndorsementsStale);
     }
     if trust.require_cert_chain_ocsp_valid && ocsp_lower != "good" {
         return Err(Denial::RootUntrusted);
@@ -937,7 +1065,7 @@ pub(crate) fn verify_and_parse_spdm_quote(
     }
     if ocsp_produced < trust.min_collateral_issued_ms
         || ocsp_produced > now_ms.saturating_add(trust.max_clock_skew_ms)
-        || now_ms.saturating_sub(ocsp_produced) > trust.max_collateral_age_ms
+        || now_ms.saturating_sub(ocsp_produced) >= trust.max_collateral_age_ms
         || now_ms >= ocsp_next_update
     {
         return Err(Denial::EndorsementsStale);
@@ -960,6 +1088,11 @@ pub(crate) fn verify_and_parse_spdm_quote(
         let model = g.model.to_ascii_uppercase();
         validate_text(&architecture)?;
         validate_text(&model)?;
+        if let Some(inferred_arch) = infer_architecture_from_hwmodel(&model)
+            && inferred_arch != architecture
+        {
+            return Err(Denial::MeasurementMismatch);
+        }
         if let Some(bp) = &g.board_part {
             validate_text(bp)?;
         }
@@ -1007,7 +1140,15 @@ pub(crate) fn verify_and_parse_spdm_quote(
         });
     }
 
-    let expires_at_ms = envelope.report.expires_at_ms.get().min(ocsp_next_update);
+    let mut expires_at_ms = envelope
+        .report
+        .expires_at_ms
+        .get()
+        .min(ocsp_next_update)
+        .min(ocsp_produced.saturating_add(trust.max_collateral_age_ms));
+    if let Some(cert_not_after_ms) = cert_chain_not_after_ms {
+        expires_at_ms = expires_at_ms.min(cert_not_after_ms);
+    }
     Ok(NormalizedGpuReport {
         evidence_format: "spdm-cc-quote",
         issuer,
@@ -1108,12 +1249,13 @@ pub(crate) fn verify_normalized_report(
         }
 
         // Debug / devtools status check (fail closed).
-        let is_debug_ok = matches!(
-            gpu.debug_status.as_str(),
-            "disabled" | "disabled-by-default" | "prod"
-        );
-        if !trust.allow_debug_mode && !is_debug_ok {
+        if !trust.allow_debug_mode && !is_disabled_debug_status(&gpu.debug_status) {
             return Err(Denial::DebugMode);
+        }
+
+        // Active security advisories fail closed.
+        if !gpu.advisories.is_empty() {
+            return Err(Denial::TcbDisallowed);
         }
 
         // Secure boot and RIM signature/match posture.
@@ -1239,6 +1381,9 @@ pub(crate) fn verify_normalized_report(
             .issued_at_ms
             .saturating_add(trust.max_collateral_age_ms),
     );
+    if valid_until_ms <= now_ms {
+        return Err(Denial::EndorsementsStale);
+    }
 
     let mut measurements = BTreeMap::from([
         ("gpu_count".to_owned(), serde_json::json!(gpu_count)),

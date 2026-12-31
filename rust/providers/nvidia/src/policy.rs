@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use binary_attestation_core::{
     B64Url, Challenge, DEFAULT_MAX_CLOCK_SKEW_MS, Denial, MAX_BUNDLE_BYTES, PolicyDecision,
     PolicyEvaluator, ProviderPolicyArtifact, SignedSecuritySnapshot, U64Decimal, VerifiedComponent,
-    jcs_bytes, validate_text,
+    constant_time_eq, jcs_bytes, validate_text,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -156,9 +156,8 @@ pub struct NvidiaGpuPolicyArtifactV1 {
     /// report full split driver/VBIOS RIM verification claims (`measres == "success"`
     /// and all `x-nvidia-gpu-{driver,vbios}-rim-*` and report verification booleans
     /// `true`) without emitting a raw `x-nvidia-gpu-rim-digest` claim. Requires
-    /// pinned NRAS JWKs + `allowed_issuers`, and requires non-empty
-    /// `allowed_driver_versions` + `allowed_vbios_versions` whenever
-    /// `allowed_rim_digests` is empty.
+    /// pinned NRAS JWKs + `allowed_issuers` AND non-empty `allowed_driver_versions`
+    /// + `allowed_vbios_versions` (even when `allowed_rim_digests` is also set).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_nras_verified_rim_without_digest: bool,
 }
@@ -231,6 +230,9 @@ impl NvidiaGpuPolicyArtifactV1 {
             self.allow_nras_verified_rim_without_digest,
         )?;
         let allowed_evidence_statuses = unique_uppercase(&self.allowed_evidence_statuses, false)?;
+        if allowed_evidence_statuses.iter().any(|status| status != "PASS") {
+            return Err(Denial::VerifierUnavailable);
+        }
         let allowed_issuers = unique_text(&self.allowed_issuers, true)?;
 
         let mut pinned_jwks = BTreeMap::new();
@@ -247,9 +249,7 @@ impl NvidiaGpuPolicyArtifactV1 {
             if pinned_jwks.is_empty() || allowed_issuers.is_empty() {
                 return Err(Denial::VerifierUnavailable);
             }
-            if allowed_rim_digests.is_empty()
-                && (allowed_driver_versions.is_empty() || allowed_vbios_versions.is_empty())
-            {
+            if allowed_driver_versions.is_empty() || allowed_vbios_versions.is_empty() {
                 return Err(Denial::VerifierUnavailable);
             }
         }
@@ -397,7 +397,7 @@ impl NvidiaGpuPolicyEvaluator {
 impl PolicyEvaluator for NvidiaGpuPolicyEvaluator {
     fn evaluate(
         &self,
-        _challenge: &Challenge,
+        challenge: &Challenge,
         claims: &[VerifiedComponent],
         snapshot: &SignedSecuritySnapshot,
         now_ms: u64,
@@ -405,6 +405,7 @@ impl PolicyEvaluator for NvidiaGpuPolicyEvaluator {
         if !self.snapshot.matches(snapshot) {
             return Err(Denial::SecurityEpochChanged);
         }
+        let expected_binding = challenge.binding_digest()?;
         let gpus = claims
             .iter()
             .filter(|claim| claim.provider == NVIDIA_CC_V0_PROVIDER)
@@ -416,6 +417,10 @@ impl PolicyEvaluator for NvidiaGpuPolicyEvaluator {
             return Err(Denial::PolicyMismatch);
         }
         let gpu = gpus[0];
+        let gpu_binding = gpu.binding_digest.bytes::<64>()?;
+        if !constant_time_eq(&gpu_binding, &expected_binding) {
+            return Err(Denial::BindingMismatch);
+        }
         if gpu
             .platform
             .get("profile")

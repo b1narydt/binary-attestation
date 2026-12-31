@@ -25,7 +25,7 @@ mod verifier;
 
 pub use compose::{
     DSTACK_ATTEST_V0_PROVIDER_ID, DSTACK_SUBJECT_KEY_V0_PROVIDER_ID, DSTACK_TDX_NVIDIA_CC_RELATION,
-    DstackTdxNvidiaCcRelation, DualTeePolicyEvaluator,
+    DstackTdxNvidiaCcRelation, DualTeePolicyEvaluator, validate_dual_tee_binding_edges,
 };
 #[cfg(feature = "dstack")]
 pub use compose::{DualTeeSnapshotPlugins, DualTeeWiring, verify_dual_tee_bundle};

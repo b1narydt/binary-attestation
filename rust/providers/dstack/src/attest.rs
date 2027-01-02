@@ -90,6 +90,30 @@ impl DstackAttestV0Verifier {
         // 5. Evidence-carried collateral and DCAP.
         let parsed =
             dcap_qvl::quote::Quote::parse(&envelope.quote).map_err(|_| Denial::Malformed)?;
+        // Intel TDX QGS may zero-pad a v4 quote buffer (48-byte header + 584-byte
+        // TDReport10 + 4-byte auth_data_len + auth_data), which `dcap-qvl` ignores.
+        // Reject any non-zero trailing bytes so unauthenticated data cannot be
+        // smuggled into the quote (and into `evidence_digest`).
+        if parsed.header.version == 4 && parsed.report.as_td10().is_some() {
+            const TDX_V4_AUTH_LEN_OFFSET: usize = 48 + 584;
+            if envelope.quote.len() < TDX_V4_AUTH_LEN_OFFSET + 4 {
+                return Err(Denial::Malformed);
+            }
+            let auth_len = u32::from_le_bytes(
+                envelope.quote[TDX_V4_AUTH_LEN_OFFSET..TDX_V4_AUTH_LEN_OFFSET + 4]
+                    .try_into()
+                    .map_err(|_| Denial::Malformed)?,
+            ) as usize;
+            let parsed_end = (TDX_V4_AUTH_LEN_OFFSET + 4)
+                .checked_add(auth_len)
+                .ok_or(Denial::Malformed)?;
+            if parsed_end > envelope.quote.len() {
+                return Err(Denial::Malformed);
+            }
+            if envelope.quote[parsed_end..].iter().any(|&b| b != 0) {
+                return Err(Denial::Malformed);
+            }
+        }
         let fmspc =
             hex::encode(&dcap_qvl::intel::quote_fmspc(&parsed).map_err(|_| Denial::Malformed)?)
                 .to_ascii_uppercase();

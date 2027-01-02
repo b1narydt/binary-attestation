@@ -577,4 +577,58 @@ fn dual_tee_real_dstack_tdx_with_rfc9711_nras_v4_detached_eat() {
         decision.subject_binding,
         format!("{DSTACK_SUBJECT_KEY_BRC100_RELATION}+{DSTACK_TDX_NVIDIA_CC_RELATION}")
     );
+
+    #[cfg(feature = "dstack")]
+    {
+        // End-to-end `verify_dual_tee_bundle` MUST reject a bundle that omits
+        // the `dstack-tdx-nvidia-cc-v1` binding edge (`GpuRemoteUnbound`), and
+        // accept the bundle once the edge is present.
+        let mut ch = challenge;
+        ch.issued_at_ms = U64Decimal::new(&(DSTACK_NOW_MS - 10_000).to_string()).unwrap();
+        ch.expires_at_ms = U64Decimal::new(&(DSTACK_NOW_MS + 60_000).to_string()).unwrap();
+        // Rebuild detached EAT for the fresh challenge binding digest.
+        let fresh_binding = ch.binding_digest().expect("fresh binding");
+        let fresh_nonce = expected_nonce_hex(&fresh_binding, NonceBindingMode::Bcap1ProviderSha256);
+        let mut fresh_sub = live_nras_v4_h100_submod(&fresh_nonce, "GPU-real-v4-fresh", None);
+        fresh_sub["iat"] = json!(DSTACK_IAT_SECS);
+        fresh_sub["nbf"] = json!(DSTACK_IAT_SECS);
+        fresh_sub["exp"] = json!(DSTACK_EXP_SECS);
+        let fresh_sub_jwt =
+            String::from_utf8(sign_jws_es384(&header, &fresh_sub, &key)).expect("submod jwt");
+        let fresh_digest = hex_encode(&Sha256::digest(fresh_sub_jwt.as_bytes()));
+        let fresh_overall = json!({
+            "iss": TEST_ISSUER,
+            "iat": DSTACK_IAT_SECS,
+            "nbf": DSTACK_IAT_SECS,
+            "exp": DSTACK_EXP_SECS,
+            "eat_nonce": fresh_nonce,
+            "x-nvidia-overall-att-result": true,
+            "submods": { "GPU-0": ["DIGEST", ["SHA-256", fresh_digest]] }
+        });
+        let fresh_overall_jwt =
+            String::from_utf8(sign_jws_es384(&header, &fresh_overall, &key)).expect("overall jwt");
+        let fresh_detached =
+            serde_json::to_vec(&json!([["JWT", fresh_overall_jwt], { "GPU-0": fresh_sub_jwt }]))
+                .unwrap();
+        let fresh_gpu_comp = nras_detached_component("nvidia-gpu-0", &fresh_detached);
+
+        let unbound_bundle = EvidenceBundle {
+            protocol_version: PROTOCOL_VERSION,
+            challenge_id: ch.challenge_id.clone(),
+            subject: ch.subject.clone(),
+            components: vec![cpu_component, child_component, fresh_gpu_comp],
+            binding_edges: Some(vec![child_edge]),
+        };
+        assert_eq!(
+            binary_attestation_nvidia::verify_dual_tee_bundle(
+                &ch,
+                &unbound_bundle,
+                &snapshot,
+                true,
+                DSTACK_NOW_MS
+            )
+            .err(),
+            Some(Denial::GpuRemoteUnbound)
+        );
+    }
 }
